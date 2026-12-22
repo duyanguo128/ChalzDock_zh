@@ -9,7 +9,7 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "Hardware-accelerated macOS-inspired Dock and Dynamic Island for Windows 10/11 in pure Rust"
 homepage = "https://chalzdock.vercel.app"
-repository = "https://github.com/duyanguo128/ChalzDock_zh"
+repository = "https://github.com/chals1029/ChalzDock"
 
 [[bin]]
 name = "ChalzDock"

@@ -1,8 +1,17 @@
 # 更新记录
 
-本仓库为上游 [chals1029/ChalzDock](https://github.com/chals1029/ChalzDock) 的持续功能扩展与中文本地化版本。以下记录本分支 v21–v31 的主要改动。
+本仓库为上游 [chals1029/ChalzDock](https://github.com/chals1029/ChalzDock) 的持续功能扩展与中文本地化版本。以下记录本分支 v21–v32 的主要改动。
 
-## v31（当前发布版）
+## v32（当前发布版）
+
+- 自选股页右上角数据源标识左侧新增**精确到秒的实时时钟**（`HH:MM:SS  EastMoney` / `HH:MM:SS  Tencent`），每秒自动刷新，便于判断行情刷新时刻。
+- **修复「清打印队列」使其真实可用**：
+  - 原实现把 `EnumPrintersW` / `EnumJobsW` 首次探测的 `ERROR_INSUFFICIENT_BUFFER`（122）误判为失败，导致枚举直接返回空；
+  - 原实现动态加载未导出的 `DeleteJobW`，删除必然失败；
+  - 改为正确读取所需缓冲区后重试，并使用 `SetJobW(hPrinter, JobId, 0, NULL, JOB_CONTROL_DELETE)` 删除作业；已在本机 11 台打印机与真实测试作业上端到端验证。
+- 单测 503 项全部通过，release 构建与运行验证通过。
+
+## v31
 
 - 重查全部 AI 服务商余额接口：确认硅基流动国内/国际站 `410 deprecated`，明确显示「接口已停用」与可点击的「打开控制台」按钮（改用 `ShellExecuteW` 打开浏览器，修复先前点击无反应）。
 - 去掉余额区红框图例。

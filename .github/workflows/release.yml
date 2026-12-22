@@ -33,7 +33,7 @@ jobs:
           Copy-Item $exe "dist\portable\ChalzDock.exe"
           Copy-Item "README.md", "LICENSE", "CHANGELOG.md", "docs\使用说明.md" "dist\portable\"
           Compress-Archive -Path "dist\portable\*" -DestinationPath "ChalzDock-Portable.zip" -CompressionLevel Optimal
-          Copy-Item $exe "dist\setup\bin\ChalzDock-v31.exe"
+          Copy-Item $exe "dist\setup\bin\ChalzDock.exe"
           Copy-Item "installer\install.bat", "installer\uninstall.bat" "dist\setup\installer\"
           Copy-Item "README.md", "LICENSE", "CHANGELOG.md", "docs\使用说明.md" "dist\setup\"
           Compress-Archive -Path "dist\setup\*" -DestinationPath "ChalzDock-Setup.zip" -CompressionLevel Optimal

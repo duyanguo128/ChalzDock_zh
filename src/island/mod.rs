@@ -24,6 +24,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::core::w;
 
@@ -1057,6 +1058,8 @@ pub struct DynamicIslandView {
     stock_quotes: HashMap<String, crate::sys::stock::StockQuote>,
     stock_updated: String,
     stock_source: &'static str,
+    /// 股票页顶部时钟上次重绘的 Unix 秒，用于每秒刷新 HH:MM:SS
+    stock_clock_sec: u64,
     stock_scroll: usize,
     /// K 线缓存：(code, period) -> bars
     stock_kline: HashMap<(String, KlinePeriod), Vec<KlineBar>>,
@@ -1286,6 +1289,7 @@ impl DynamicIslandView {
             stock_quotes: HashMap::new(),
             stock_updated: String::new(),
             stock_source: "eastmoney",
+            stock_clock_sec: 0,
             stock_scroll: 0,
             stock_kline: HashMap::new(),
             stock_intraday: HashMap::new(),
@@ -3330,6 +3334,15 @@ impl DynamicIslandView {
                     self.web_search_caret_on = caret_on;
                     caret_redraw = true;
                 }
+            }
+        }
+
+        // 股票页顶部时钟精确到秒：每秒触发一次重绘
+        if self.expanded && self.current_page() == IslandPage::Stock {
+            let now_sec = current_unix_secs();
+            if now_sec != self.stock_clock_sec {
+                self.stock_clock_sec = now_sec;
+                self.render_dirty = true;
             }
         }
 
@@ -9126,10 +9139,11 @@ impl DynamicIslandView {
             (0.97, 0.98, 1.0, a),
         );
         let src_tag = if self.stock_source == "tencent" { "Tencent" } else { "EastMoney" };
+        let clock_label = format!("{}  {}", format_local_hms(), src_tag);
         self.surface.draw_text(
-            src_tag,
+            &clock_label,
             &self.fmt_tiny_right,
-            rect_f(x0 + w - pad - 190.0, content_y + 8.0, 100.0, 14.0),
+            rect_f(x0 + w - pad - 200.0, content_y + 8.0, 140.0, 14.0),
             (0.62, 0.66, 0.72, a),
         );
 
@@ -10309,6 +10323,12 @@ fn current_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// 本地时间 HH:MM:SS（精确到秒），用于股票页顶部时钟
+fn format_local_hms() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
 }
 
 fn app_initial_badge(app_name: &str, title: &str) -> Option<char> {

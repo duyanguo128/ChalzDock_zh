@@ -6,7 +6,7 @@
 
 **为 Windows 10 / 11 打造的 macOS 风格灵动岛 + 液态玻璃 Dock —— 纯 Rust 编写，硬件加速，单文件免安装。**
 
-*v31 发布版 · GPL-3.0 开源 · Windows x64 · 无 Electron / WebView2 / .NET 运行时依赖*
+*v32 发布版 · GPL-3.0 开源 · Windows x64 · 无 Electron / WebView2 / .NET 运行时依赖*
 
 </div>
 
@@ -18,7 +18,7 @@
 
 ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底部（或左/右/顶部）提供一条液态玻璃 Dock。所有界面由 **Win32 + Direct2D + DirectComposition + Direct3D 11 HLSL** 直接绘制，不嵌浏览器、不打包运行时。
 
-| 项目 | 实测值（v31，Windows 11 x64） |
+| 项目 | 实测值（v32，Windows 11 x64） |
 | :--- | :--- |
 | 单文件体积 | `5,384,192` 字节 ≈ **5.1 MiB** |
 | ZIP 最高压缩 | ≈ **2.6 MiB** |
@@ -64,6 +64,7 @@ ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底�
 ![自选股列表](docs/screenshots/04-watchlist.png)
 
 - 单行六列紧凑布局，默认 **30 秒自动刷新**；行情以东方财富为主源，腾讯行情兜底，支持环境代理。
+- 右上角数据源标识左侧显示**精确到秒的本地时钟**（`HH:MM:SS  EastMoney` / `HH:MM:SS  Tencent`），每秒自动走字，方便判断行情刷新时刻。
 - **涨红跌绿**（A 股习惯），价格默认保留两位小数。
 - **批量导入**：点击 + 添加时可用逗号 `,`、分号 `;` 或空格分隔多个标的；支持 **股票代码、完整中文名、拼音首字母**（如 `gzmt`、`600519`、`贵州茅台`），自动经东方财富 suggest + 腾讯 smartbox 解析。
 - 点击任意股票行弹出 **实时分时与 K 线**：
@@ -86,6 +87,7 @@ ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底�
 - **小组件**：快捷剪贴板、保持唤醒、备忘录、搜索等可指定显示位置；Dock 模块含系统状态、电池、快捷工具、专注/勿扰、玻璃气泡放大镜。
 - **主题 / 外观 / 自动清理 / 通用**：中英文切换、玻璃质感、启动项与清理策略。
 - 其他效率能力：3D Alt-Tab 窗口切换器、DockDoor 风格窗口实时预览、离线截图 OCR（`Ctrl+Alt+O`）、取色器（`Ctrl+Alt+P`）、区域截图（`Ctrl+Alt+S`）、一键显示桌面（`Ctrl+Alt+V`）、音量/亮度/电源/打印队列、农历与节气、倒计时、Everything 文件检索等。
+- **清打印队列（真实调用 Win32 打印后台）**：枚举本机与已连接的全部打印机，逐台读取后台作业并用 `SetJobW(JOB_CONTROL_DELETE)` 删除，完成后弹出通知显示删除结果。普通权限可删除自己提交的作业；系统或他人提交的作业会被后台拒绝并计入失败数。
 
 ---
 
@@ -97,8 +99,8 @@ ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底�
 
 | 版本 | 文件 | 适合人群 | 是否改动系统 |
 | :--- | :--- | :--- | :--- |
-| **免安装绿色版（Portable）** | `ChalzDock-v31-Portable.zip`（或单独的 `ChalzDock-v31.exe`） | 想解压即用、放 U 盘、不写注册表 | 否；配置仍在 `%LOCALAPPDATA%\ChalzDock\` |
-| **安装版（Setup）** | `ChalzDock-v31-Setup.zip` | 希望开机自启、桌面快捷方式、固定安装目录 | 是；写入 `HKCU\Run` 与快捷方式，可一键卸载 |
+| **免安装绿色版（Portable）** | `ChalzDock-v32-Portable.zip`（或单独的 `ChalzDock-v32.exe`） | 想解压即用、放 U 盘、不写注册表 | 否；配置仍在 `%LOCALAPPDATA%\ChalzDock\` |
+| **安装版（Setup）** | `ChalzDock-v32-Setup.zip` | 希望开机自启、桌面快捷方式、固定安装目录 | 是；写入 `HKCU\Run` 与快捷方式，可一键卸载 |
 
 **免安装版**：解压后双击 `ChalzDock.exe` 即可，无需管理员权限。
 
@@ -109,15 +111,15 @@ ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底�
 校验完整性（可选）：
 
 ```powershell
-Get-FileHash .\ChalzDock-v31.exe -Algorithm SHA256
+Get-FileHash .\ChalzDock-v32.exe -Algorithm SHA256
 ```
 
-v31 发布文件 SHA256（亦见 `bin\RELEASE_SHA256SUMS.txt`）：
+v32 发布文件 SHA256（亦见 `bin\RELEASE_SHA256SUMS.txt`）：
 
 ```text
-6374ef0afbbd3c6c7be3a1664d43636cae9afd0b7d18fa4b58afaa181d647c75  ChalzDock-v31.exe
-b94eae2e31a39fd01b17818889a41571b204251438bb68045ecbcb3de1c793c1  ChalzDock-v31-Portable.zip
-8e5e732e2d3d794fed31e64dcaca6498b40f64f3da448411acc8b43a7657757b  ChalzDock-v31-Setup.zip
+fe83c1193f832b054e7a86a4a74e64151e183ff4363ebd2e01910332a490cfa8  ChalzDock-v32.exe
+
+两个 zip 包的校验值见 `bin\RELEASE_SHA256SUMS.txt`。
 ```
 
 ### 方式 B：从源码自行编译
@@ -148,7 +150,7 @@ cargo test --release
 ## 文档
 
 - [完整使用说明](docs/使用说明.md) —— 逐项操作指南、快捷键、常见问题
-- [更新记录](CHANGELOG.md) —— v21 至 v31 功能演进
+- [更新记录](CHANGELOG.md) —— v21 至 v32 功能演进
 - [截图清单](docs/screenshots/README.md) —— 图片说明与脱敏说明
 - [设计说明](DESIGN.md) / [隐私说明](PRIVACY.md)
 

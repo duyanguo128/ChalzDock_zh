@@ -4,9 +4,11 @@ chcp 65001 >nul
 title ChalzDock Installer
 
 set "ROOT=%~dp0.."
-set "EXE=%ROOT%\bin\ChalzDock-v31.exe"
-if not exist "%EXE%" (
-  echo [ERROR] %EXE% not found.
+set "EXE="
+for /f "delims=" %%F in ('dir /b /o-n "%ROOT%\bin\ChalzDock-v*.exe" 2^>nul') do if not defined EXE set "EXE=%ROOT%\bin\%%F"
+if not defined EXE if exist "%ROOT%\bin\ChalzDock.exe" set "EXE=%ROOT%\bin\ChalzDock.exe"
+if not defined EXE (
+  echo [ERROR] No ChalzDock executable found in "%ROOT%\bin".
   exit /b 1
 )
 
