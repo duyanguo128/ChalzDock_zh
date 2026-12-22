@@ -6,7 +6,7 @@
 
 **为 Windows 10 / 11 打造的 macOS 风格灵动岛 + 液态玻璃 Dock —— 纯 Rust 编写，硬件加速，单文件免安装。**
 
-*v32 发布版 · GPL-3.0 开源 · Windows x64 · 无 Electron / WebView2 / .NET 运行时依赖*
+*v33 发布版 · GPL-3.0 开源 · Windows x64 · 无 Electron / WebView2 / .NET 运行时依赖*
 
 </div>
 
@@ -18,7 +18,7 @@
 
 ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底部（或左/右/顶部）提供一条液态玻璃 Dock。所有界面由 **Win32 + Direct2D + DirectComposition + Direct3D 11 HLSL** 直接绘制，不嵌浏览器、不打包运行时。
 
-| 项目 | 实测值（v32，Windows 11 x64） |
+| 项目 | 实测值（v33，Windows 11 x64） |
 | :--- | :--- |
 | 单文件体积 | `5,384,192` 字节 ≈ **5.1 MiB** |
 | ZIP 最高压缩 | ≈ **2.6 MiB** |
@@ -64,8 +64,8 @@ ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底�
 ![自选股列表](docs/screenshots/04-watchlist.png)
 
 - 单行六列紧凑布局，默认 **30 秒自动刷新**；行情以东方财富为主源，腾讯行情兜底，支持环境代理。
-- 右上角数据源标识左侧显示**精确到秒的本地时钟**（`HH:MM:SS  EastMoney` / `HH:MM:SS  Tencent`），每秒自动走字，方便判断行情刷新时刻。
-- **涨红跌绿**（A 股习惯），价格默认保留两位小数。
+- 右上角数据源标识左侧显示**精确到秒的本地时钟**（`HH:MM:SS` 奶白色大号字 + `EastMoney` / `Tencent`，间隔约两空格），整体左移且不挤占 + 按钮，每秒自动走字，方便判断行情刷新时刻。
+- **涨红跌绿**（A 股习惯），价格默认保留两位小数；0% 按红色计入「涨」，顶部 ▲/▼ 计数与行颜色完全同源。
 - **批量导入**：点击 + 添加时可用逗号 `,`、分号 `;` 或空格分隔多个标的；支持 **股票代码、完整中文名、拼音首字母**（如 `gzmt`、`600519`、`贵州茅台`），自动经东方财富 suggest + 腾讯 smartbox 解析。
 - 点击任意股票行弹出 **实时分时与 K 线**：
 
@@ -99,8 +99,8 @@ ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底�
 
 | 版本 | 文件 | 适合人群 | 是否改动系统 |
 | :--- | :--- | :--- | :--- |
-| **免安装绿色版（Portable）** | `ChalzDock-v32-Portable.zip`（或单独的 `ChalzDock-v32.exe`） | 想解压即用、放 U 盘、不写注册表 | 否；配置仍在 `%LOCALAPPDATA%\ChalzDock\` |
-| **安装版（Setup）** | `ChalzDock-v32-Setup.zip` | 希望开机自启、桌面快捷方式、固定安装目录 | 是；写入 `HKCU\Run` 与快捷方式，可一键卸载 |
+| **免安装绿色版（Portable）** | `ChalzDock-v33-Portable.zip`（或单独的 `ChalzDock-v33.exe`） | 想解压即用、放 U 盘、不写注册表 | 否；配置仍在 `%LOCALAPPDATA%\ChalzDock\` |
+| **安装版（Setup）** | `ChalzDock-v33-Setup.zip` | 希望开机自启、桌面快捷方式、固定安装目录 | 是；写入 `HKCU\Run` 与快捷方式，可一键卸载 |
 
 **免安装版**：解压后双击 `ChalzDock.exe` 即可，无需管理员权限。
 
@@ -111,13 +111,13 @@ ChalzDock 在屏幕顶部提供一颗可交互的「灵动岛」胶囊，在底�
 校验完整性（可选）：
 
 ```powershell
-Get-FileHash .\ChalzDock-v32.exe -Algorithm SHA256
+Get-FileHash .\ChalzDock-v33.exe -Algorithm SHA256
 ```
 
-v32 发布文件 SHA256（亦见 `bin\RELEASE_SHA256SUMS.txt`）：
+v33 发布文件 SHA256（亦见 `bin\RELEASE_SHA256SUMS.txt`）：
 
 ```text
-fe83c1193f832b054e7a86a4a74e64151e183ff4363ebd2e01910332a490cfa8  ChalzDock-v32.exe
+5700e8ac25fd14f200c9532cf9d8136a8f7ed12b9fe445a97e0608dac438ebe5  ChalzDock-v33.exe
 
 两个 zip 包的校验值见 `bin\RELEASE_SHA256SUMS.txt`。
 ```
@@ -150,7 +150,7 @@ cargo test --release
 ## 文档
 
 - [完整使用说明](docs/使用说明.md) —— 逐项操作指南、快捷键、常见问题
-- [更新记录](CHANGELOG.md) —— v21 至 v32 功能演进
+- [更新记录](CHANGELOG.md) —— v21 至 v33 功能演进
 - [截图清单](docs/screenshots/README.md) —— 图片说明与脱敏说明
 - [设计说明](DESIGN.md) / [隐私说明](PRIVACY.md)
 

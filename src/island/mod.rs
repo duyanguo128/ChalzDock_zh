@@ -1115,6 +1115,7 @@ pub struct DynamicIslandView {
     fmt_tiny: IDWriteTextFormat,
     fmt_tiny_right: IDWriteTextFormat,
     fmt_tiny_center: IDWriteTextFormat,
+    fmt_stock_clock: IDWriteTextFormat,
     fmt_center: IDWriteTextFormat,
     fmt_right: IDWriteTextFormat,
     fmt_idle_clock: IDWriteTextFormat,
@@ -1184,6 +1185,12 @@ impl DynamicIslandView {
                 9.5,
                 FontWeight::SemiBold,
                 TextAlign::Center,
+                false,
+            )?,
+            fmt_stock_clock: gfx.create_text_format(
+                12.0,
+                FontWeight::SemiBold,
+                TextAlign::Right,
                 false,
             )?,
             fmt_center: gfx.create_text_format(
@@ -5441,13 +5448,13 @@ impl DynamicIslandView {
                     .stock_watchlist
                     .iter()
                     .filter_map(|s| self.stock_quotes.get(&s.code))
-                    .filter(|q| q.change_pct > 0.0)
+                    .filter(|q| stock_change_is_up(q.change_pct))
                     .count();
                 let down = self
                     .stock_watchlist
                     .iter()
                     .filter_map(|s| self.stock_quotes.get(&s.code))
-                    .filter(|q| q.change_pct < 0.0)
+                    .filter(|q| !stock_change_is_up(q.change_pct))
                     .count();
                 // 红涨绿跌：▲ 红色代表上涨只数，▼ 绿色代表下跌只数
                 let arrow_r = rect_f(x0 + w - 96.0, y0, 80.0, h);
@@ -9138,12 +9145,18 @@ impl DynamicIslandView {
             rect_f(x0 + pad, content_y + 4.0, 140.0, 22.0),
             (0.97, 0.98, 1.0, a),
         );
-        let src_tag = if self.stock_source == "tencent" { "Tencent" } else { "EastMoney" };
-        let clock_label = format!("{}  {}", format_local_hms(), src_tag);
+        // 时间放大一号、奶白色，整体左移，与数据源标识之间留约两个空格间距
         self.surface.draw_text(
-            &clock_label,
+            &format_local_hms(),
+            &self.fmt_stock_clock,
+            rect_f(x0 + w - pad - 239.0, content_y + 4.0, 94.0, 20.0),
+            (0.98, 0.96, 0.90, a),
+        );
+        let src_tag = if self.stock_source == "tencent" { "Tencent" } else { "EastMoney" };
+        self.surface.draw_text(
+            src_tag,
             &self.fmt_tiny_right,
-            rect_f(x0 + w - pad - 200.0, content_y + 8.0, 140.0, 14.0),
+            rect_f(x0 + w - pad - 156.0, content_y + 8.0, 76.0, 14.0),
             (0.62, 0.66, 0.72, a),
         );
 
@@ -9248,7 +9261,7 @@ impl DynamicIslandView {
             let quote = self.stock_quotes.get(&stock.code);
             let name = quote.map(|q| q.name.as_str()).filter(|s| !s.is_empty()).unwrap_or(stock.display_name());
             let (up, col) = quote.map(|q| {
-                let u = q.change_pct >= 0.0;
+                let u = stock_change_is_up(q.change_pct);
                 (u, if u { (0.94, 0.32, 0.30, a) } else { (0.20, 0.78, 0.42, a) })
             }).unwrap_or((true, dim));
 
@@ -10329,6 +10342,12 @@ fn current_unix_secs() -> u64 {
 fn format_local_hms() -> String {
     let st = unsafe { GetLocalTime() };
     format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+}
+
+/// 红涨绿跌的统一判定：0% 显示为红色，因此计入「涨」，
+/// 与自选股行颜色、▲/▼ 统计保持一致。
+fn stock_change_is_up(change_pct: f32) -> bool {
+    change_pct >= 0.0
 }
 
 fn app_initial_badge(app_name: &str, title: &str) -> Option<char> {
@@ -13486,5 +13505,18 @@ mod tests {
         let mut hidden_hits: Vec<HitBox> = Vec::new();
         let _ = push_memo_row_hits(&mut hidden_hits, hidden_card, vp_r, 9);
         assert!(hidden_hits.is_empty(), "fully hidden row must not be clickable");
+    }
+
+    #[test]
+    fn stock_change_is_up_counts_flat_red_as_up() {
+        assert!(stock_change_is_up(1.5));
+        assert!(stock_change_is_up(0.0), "0% is displayed red and must count as up");
+        assert!(!stock_change_is_up(-1.5));
+        // 与股票行显示颜色/▲▼ 统计完全同源：每个标的必落入涨或跌之一
+        let samples = [1.2_f32, 0.0, -0.8, 0.01, -0.01, -3.4];
+        let up = samples.iter().filter(|&&v| stock_change_is_up(v)).count();
+        let down = samples.iter().filter(|&&v| !stock_change_is_up(v)).count();
+        assert_eq!(up + down, samples.len());
+        assert_eq!(up, 3);
     }
 }
