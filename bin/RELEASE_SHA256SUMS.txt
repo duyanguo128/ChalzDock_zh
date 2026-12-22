@@ -1,0 +1,3 @@
+6374ef0afbbd3c6c7be3a1664d43636cae9afd0b7d18fa4b58afaa181d647c75  ChalzDock-v31.exe
+b94eae2e31a39fd01b17818889a41571b204251438bb68045ecbcb3de1c793c1  ChalzDock-v31-Portable.zip
+8e5e732e2d3d794fed31e64dcaca6498b40f64f3da448411acc8b43a7657757b  ChalzDock-v31-Setup.zip

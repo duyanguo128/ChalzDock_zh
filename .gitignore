@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Landing page build, compiled binary & local Vercel state
+/site/node_modules/
+/site/dist/
+/site/.vercel/
+/site/public/ChalzDock.exe
+*.tsbuildinfo
+
+# Local promo videos, legacy crate & internal agent rules
+/promo/
+/promo-ad/
+/watchdog/
+AGENTS.md
+
+# Environment, secrets & local logs
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
