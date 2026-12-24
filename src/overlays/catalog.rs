@@ -1,3 +1,4 @@
+use crate::config::StartPinnedApp;
 use crate::shell::icons::{extract_icon, RawIcon};
 use crate::shell::windows::DockAppItem;
 use serde::{Deserialize, Serialize};
@@ -88,9 +89,123 @@ impl Drop for IconWorker {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct StartPinRules {
+    pinned: Vec<StartPinnedApp>,
+    unpinned: Vec<String>,
+}
+
+/// Normalizes a launch target path/URI for stable cross-reload Start pin identity.
+pub fn canonical_target_key(target: &str) -> String {
+    let trimmed = target.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.replace('/', "\\").to_ascii_lowercase()
+}
+
+/// Returns the best canonical target string for a Dock item (`launch_target` preferred over `exe_path`).
+pub fn canonical_item_target(item: &DockAppItem) -> String {
+    let raw = if !item.launch_target.trim().is_empty() {
+        item.launch_target.as_str()
+    } else {
+        item.exe_path.as_str()
+    };
+    raw.trim().trim_matches('"').trim().to_string()
+}
+
+/// Produces a stable Start pin/unpin key that distinguishes same-name shortcuts with different targets.
+pub fn stable_start_pin_key(id: &str, target: &str, name: &str) -> String {
+    let norm_target = canonical_target_key(target);
+    if !norm_target.is_empty() {
+        return format!("target:{norm_target}");
+    }
+    let norm_id = id.trim().to_ascii_lowercase();
+    if !norm_id.is_empty() {
+        return format!("id:{norm_id}");
+    }
+    format!("name:{}", name.trim().to_ascii_lowercase())
+}
+
+fn entry_dedupe_key(id: &str, target: &str, name_lower: &str) -> String {
+    stable_start_pin_key(id, target, name_lower)
+}
+
+fn same_app_identity(
+    a_id: &str,
+    a_target: &str,
+    a_name_lower: &str,
+    b_id: &str,
+    b_target: &str,
+    b_name_lower: &str,
+) -> bool {
+    let at = canonical_target_key(a_target);
+    let bt = canonical_target_key(b_target);
+    if !at.is_empty() && !bt.is_empty() {
+        return at == bt;
+    }
+    if !a_id.is_empty() && !b_id.is_empty() && a_id.eq_ignore_ascii_case(b_id) {
+        return true;
+    }
+    at.is_empty() && bt.is_empty() && a_name_lower == b_name_lower
+}
+
+fn is_legacy_unpin_unambiguous(
+    key_lower: &str,
+    name_counts: &HashMap<String, usize>,
+    id_counts: &HashMap<String, usize>,
+) -> bool {
+    let by_name = name_counts.get(key_lower).copied().unwrap_or(0);
+    let by_id = id_counts.get(key_lower).copied().unwrap_or(0);
+    (by_name == 1 && by_id <= 1) || (by_id == 1 && by_name <= 1)
+}
+
+fn matches_unpin_rule(
+    id: &str,
+    target: &str,
+    name_lower: &str,
+    unpinned: &[String],
+    name_counts: &HashMap<String, usize>,
+    id_counts: &HashMap<String, usize>,
+) -> bool {
+    let target_norm = canonical_target_key(target);
+    let id_lower = id.trim().to_ascii_lowercase();
+    for raw in unpinned {
+        let key = raw.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(t) = key.strip_prefix("target:") {
+            if !target_norm.is_empty() && target_norm == t {
+                return true;
+            }
+        } else if let Some(rule_id) = key.strip_prefix("id:") {
+            if !id_lower.is_empty() && id_lower == rule_id {
+                return true;
+            }
+        } else if let Some(rule_name) = key.strip_prefix("name:") {
+            if target_norm.is_empty()
+                && name_lower == rule_name
+                && name_counts.get(name_lower).copied().unwrap_or(0) <= 1
+            {
+                return true;
+            }
+        } else {
+            // Legacy bare string (name or id): only apply when unambiguous across distinct apps
+            if (name_lower == key || id_lower == key)
+                && is_legacy_unpin_unambiguous(&key, name_counts, id_counts)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub struct AppCatalog {
     entries: Arc<Mutex<Vec<AppEntry>>>,
     entries_version: Arc<AtomicU64>,
+    pin_rules: Arc<Mutex<StartPinRules>>,
     recent: Vec<String>,
     icon_cache: Arc<Mutex<IconCache>>,
     icons_version: Arc<AtomicU64>,
@@ -102,6 +217,7 @@ impl Default for AppCatalog {
         Self {
             entries: Arc::default(),
             entries_version: Arc::new(AtomicU64::new(next_catalog_version())),
+            pin_rules: Arc::default(),
             recent: Vec::new(),
             icon_cache: Arc::default(),
             icons_version: Arc::new(AtomicU64::new(next_catalog_version())),
@@ -111,39 +227,222 @@ impl Default for AppCatalog {
 }
 
 impl AppCatalog {
+    #[allow(dead_code)]
     pub fn start(pinned: &[DockAppItem]) -> Self {
+        Self::start_with_pins(pinned, &[], &[])
+    }
+
+    pub fn start_with_pins(
+        pinned: &[DockAppItem],
+        start_pinned: &[StartPinnedApp],
+        start_unpinned: &[String],
+    ) -> Self {
+        let catalog = Self::build_initial(pinned, start_pinned, start_unpinned);
+        catalog.spawn_scan(scan_installed_apps);
+        catalog
+    }
+
+    fn build_initial(
+        pinned: &[DockAppItem],
+        start_pinned: &[StartPinnedApp],
+        start_unpinned: &[String],
+    ) -> Self {
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        let mut seen_for_count: HashSet<String> = HashSet::new();
+        for sp in start_pinned {
+            let nl = sp.name.to_ascii_lowercase();
+            let dk = entry_dedupe_key(&sp.id, &sp.target, &nl);
+            if seen_for_count.insert(dk) {
+                *name_counts.entry(nl).or_insert(0) += 1;
+                *id_counts.entry(sp.id.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        for p in pinned {
+            let nl = p.name.to_ascii_lowercase();
+            let tgt = canonical_item_target(p);
+            let dk = entry_dedupe_key(&p.id, &tgt, &nl);
+            if seen_for_count.insert(dk) {
+                *name_counts.entry(nl).or_insert(0) += 1;
+                *id_counts.entry(p.id.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+
         let mut initial = Vec::new();
         let mut seen = HashSet::new();
 
+        for sp in start_pinned {
+            let name_lower = sp.name.to_ascii_lowercase();
+            if matches_unpin_rule(
+                &sp.id,
+                &sp.target,
+                &name_lower,
+                start_unpinned,
+                &name_counts,
+                &id_counts,
+            ) {
+                continue;
+            }
+            let dedupe = entry_dedupe_key(&sp.id, &sp.target, &name_lower);
+            if seen.insert(dedupe) {
+                initial.push(AppEntry {
+                    id: sp.id.clone(),
+                    name: sp.name.clone(),
+                    subtitle: "Pinned app".to_string(),
+                    target: sp.target.clone(),
+                    is_pinned: true,
+                    is_system: false,
+                    name_lower,
+                    subtitle_lower: "pinned app".to_string(),
+                });
+            }
+        }
+
         for p in pinned {
-            let key = p.name.to_ascii_lowercase();
-            if seen.insert(key.clone()) {
+            let name_lower = p.name.to_ascii_lowercase();
+            let target = canonical_item_target(p);
+            if matches_unpin_rule(
+                &p.id,
+                &target,
+                &name_lower,
+                start_unpinned,
+                &name_counts,
+                &id_counts,
+            ) {
+                continue;
+            }
+            let dedupe = entry_dedupe_key(&p.id, &target, &name_lower);
+            if seen.insert(dedupe) {
                 initial.push(AppEntry {
                     id: p.id.clone(),
                     name: p.name.clone(),
-                    subtitle: tr!("Pinned app").to_string(),
-                    target: p.launch_target.clone(),
+                    subtitle: "Pinned app".to_string(),
+                    target,
                     is_pinned: true,
                     is_system: false,
-                    name_lower: key,
+                    name_lower,
                     subtitle_lower: "pinned app".to_string(),
                 });
             }
         }
 
         for b in builtin_entries() {
-            if seen.insert(b.name_lower.clone()) {
+            let dedupe = entry_dedupe_key(&b.id, &b.target, &b.name_lower);
+            if seen.insert(dedupe) {
                 initial.push(b);
             }
         }
 
-        let catalog = Self {
+        Self {
             entries: Arc::new(Mutex::new(initial)),
+            pin_rules: Arc::new(Mutex::new(StartPinRules {
+                pinned: start_pinned.to_vec(),
+                unpinned: start_unpinned.to_vec(),
+            })),
             recent: load_recent(),
             ..Self::default()
+        }
+    }
+
+    pub fn is_start_pinned(&self, item: &DockAppItem) -> bool {
+        let name_l = item.name.to_ascii_lowercase();
+        let target = canonical_item_target(item);
+        let Ok(list) = self.entries.lock() else {
+            return false;
         };
-        catalog.spawn_scan(scan_installed_apps);
-        catalog
+        list.iter().any(|e| {
+            e.is_pinned && same_app_identity(&e.id, &e.target, &e.name_lower, &item.id, &target, &name_l)
+        })
+    }
+
+    pub fn set_start_pinned(&self, item: &DockAppItem, pinned: bool) {
+        let name_l = item.name.to_ascii_lowercase();
+        let target = canonical_item_target(item);
+        let stable_key = stable_start_pin_key(&item.id, &target, &item.name);
+
+        if let Ok(mut rules) = self.pin_rules.lock() {
+            if pinned {
+                rules.unpinned.retain(|k| {
+                    let kl = k.trim().to_ascii_lowercase();
+                    kl != stable_key
+                });
+                if !rules.pinned.iter().any(|sp| {
+                    same_app_identity(
+                        &sp.id,
+                        &sp.target,
+                        &sp.name.to_ascii_lowercase(),
+                        &item.id,
+                        &target,
+                        &name_l,
+                    )
+                }) {
+                    rules.pinned.push(StartPinnedApp {
+                        id: item.id.clone(),
+                        name: item.name.clone(),
+                        target: target.clone(),
+                    });
+                }
+            } else {
+                rules.pinned.retain(|sp| {
+                    !same_app_identity(
+                        &sp.id,
+                        &sp.target,
+                        &sp.name.to_ascii_lowercase(),
+                        &item.id,
+                        &target,
+                        &name_l,
+                    )
+                });
+                if !rules
+                    .unpinned
+                    .iter()
+                    .any(|k| k.trim().eq_ignore_ascii_case(&stable_key))
+                {
+                    rules.unpinned.push(stable_key);
+                }
+            }
+        }
+
+        if let Ok(mut list) = self.entries.lock() {
+            let mut matched = false;
+            for entry in list.iter_mut() {
+                if same_app_identity(
+                    &entry.id,
+                    &entry.target,
+                    &entry.name_lower,
+                    &item.id,
+                    &target,
+                    &name_l,
+                ) {
+                    entry.is_pinned = pinned;
+                    if pinned && entry.subtitle.is_empty() {
+                        entry.subtitle = "Pinned app".to_string();
+                        entry.subtitle_lower = "pinned app".to_string();
+                    }
+                    matched = true;
+                }
+            }
+            if !matched && pinned {
+                list.push(AppEntry {
+                    id: item.id.clone(),
+                    name: item.name.clone(),
+                    subtitle: "Pinned app".to_string(),
+                    target,
+                    is_pinned: true,
+                    is_system: false,
+                    name_lower: name_l,
+                    subtitle_lower: "pinned app".to_string(),
+                });
+            }
+            list.sort_by(|a, b| {
+                b.is_pinned
+                    .cmp(&a.is_pinned)
+                    .then_with(|| a.name_lower.cmp(&b.name_lower))
+                    .then_with(|| canonical_target_key(&a.target).cmp(&canonical_target_key(&b.target)))
+            });
+        }
+        self.entries_version
+            .store(next_catalog_version(), Ordering::Release);
     }
 
     fn spawn_scan(
@@ -152,13 +451,49 @@ impl AppCatalog {
     ) -> thread::JoinHandle<()> {
         let bg_entries = Arc::clone(&self.entries);
         let version = Arc::clone(&self.entries_version);
+        let pin_rules = Arc::clone(&self.pin_rules);
         thread::spawn(move || {
             let scanned = scan();
+            let rules_snap = pin_rules
+                .lock()
+                .map(|r| r.clone())
+                .unwrap_or_default();
             if let Ok(mut list) = bg_entries.lock() {
-                let mut existing: HashSet<String> =
-                    list.iter().map(|e| e.name_lower.clone()).collect();
-                for item in scanned {
-                    if existing.insert(item.name_lower.clone()) {
+                let mut existing: HashSet<String> = list
+                    .iter()
+                    .map(|e| entry_dedupe_key(&e.id, &e.target, &e.name_lower))
+                    .collect();
+
+                let mut name_counts: HashMap<String, usize> = HashMap::new();
+                let mut id_counts: HashMap<String, usize> = HashMap::new();
+                for e in list.iter().chain(scanned.iter()) {
+                    *name_counts.entry(e.name_lower.clone()).or_insert(0) += 1;
+                    *id_counts.entry(e.id.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+
+                for mut item in scanned {
+                    let dedupe = entry_dedupe_key(&item.id, &item.target, &item.name_lower);
+                    if existing.insert(dedupe) {
+                        let explicitly_unpinned = matches_unpin_rule(
+                            &item.id,
+                            &item.target,
+                            &item.name_lower,
+                            &rules_snap.unpinned,
+                            &name_counts,
+                            &id_counts,
+                        );
+                        let explicitly_pinned = !explicitly_unpinned
+                            && rules_snap.pinned.iter().any(|sp| {
+                                same_app_identity(
+                                    &sp.id,
+                                    &sp.target,
+                                    &sp.name.to_ascii_lowercase(),
+                                    &item.id,
+                                    &item.target,
+                                    &item.name_lower,
+                                )
+                            });
+                        item.is_pinned = explicitly_pinned;
                         list.push(item);
                     }
                 }
@@ -166,6 +501,9 @@ impl AppCatalog {
                     b.is_pinned
                         .cmp(&a.is_pinned)
                         .then_with(|| a.name_lower.cmp(&b.name_lower))
+                        .then_with(|| {
+                            canonical_target_key(&a.target).cmp(&canonical_target_key(&b.target))
+                        })
                 });
             }
             version.store(next_catalog_version(), Ordering::Release);
@@ -439,8 +777,8 @@ fn builtin_entries() -> Vec<AppEntry> {
             };
             AppEntry {
                 id: format!("sys:{}", name.to_ascii_lowercase()),
-                name: tr!(name).to_string(),
-                subtitle: tr!(sub).to_string(),
+                name: name.to_string(),
+                subtitle: sub.to_string(),
                 target,
                 is_pinned: false,
                 is_system: true,
@@ -556,9 +894,9 @@ fn scan_apps_folder() -> Vec<AppEntry> {
                 continue;
             }
             let subtitle = if is_packaged_aumid(aumid) {
-                tr!("Microsoft Store app")
+                "Microsoft Store app"
             } else {
-                tr!("Application")
+                "Application"
             };
             out.push(AppEntry {
                 id: format!("apps:{}", aumid.to_ascii_lowercase()),
@@ -629,10 +967,11 @@ fn walk_links(dir: &Path, out: &mut Vec<AppEntry>, depth: usize) {
                 continue;
             }
             let target = path.to_string_lossy().to_string();
+            let norm_target = canonical_target_key(&target);
             out.push(AppEntry {
-                id: format!("lnk:{}", lower),
+                id: format!("lnk:{norm_target}"),
                 name,
-                subtitle: tr!("Application").to_string(),
+                subtitle: "Application".to_string(),
                 target,
                 is_pinned: false,
                 is_system: false,
@@ -713,6 +1052,243 @@ fn fuzzy_score_lower(q: &str, c: &str) -> i32 {
         }
     }
     0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitConversion {
+    pub display: String,
+    pub copy_value: String,
+    pub subtitle: String,
+}
+
+#[derive(PartialEq, Eq)]
+enum UnitDomain {
+    Length,
+    Mass,
+    Temperature,
+    Storage,
+    Typography,
+}
+
+struct Unit {
+    domain: UnitDomain,
+    symbol: &'static str,
+    scale: f64,
+    // Reading in this unit at zero in the domain's base unit (e.g. 32 °F at 0 °C).
+    zero: f64,
+}
+
+fn lookup_unit(name: &str) -> Option<Unit> {
+    use UnitDomain::*;
+    let (domain, symbol, scale, zero) = match name {
+        "mm" => (Length, "mm", 0.001, 0.0),
+        "cm" => (Length, "cm", 0.01, 0.0),
+        "m" => (Length, "m", 1.0, 0.0),
+        "km" => (Length, "km", 1000.0, 0.0),
+        "in" | "inch" | "inches" => (Length, "in", 0.0254, 0.0),
+        "ft" | "foot" | "feet" => (Length, "ft", 0.3048, 0.0),
+        "yd" | "yard" | "yards" => (Length, "yd", 0.9144, 0.0),
+        "mi" | "mile" | "miles" => (Length, "mi", 1609.344, 0.0),
+        "mg" => (Mass, "mg", 0.001, 0.0),
+        "g" => (Mass, "g", 1.0, 0.0),
+        "kg" => (Mass, "kg", 1000.0, 0.0),
+        "oz" => (Mass, "oz", 28.349_523_125, 0.0),
+        "lb" | "lbs" => (Mass, "lb", 453.592_37, 0.0),
+        "c" | "celsius" => (Temperature, "°C", 1.0, 0.0),
+        "f" | "fahrenheit" => (Temperature, "°F", 5.0 / 9.0, 32.0),
+        "k" | "kelvin" => (Temperature, "K", 1.0, 273.15),
+        "b" | "bytes" => (Storage, "B", 1.0, 0.0),
+        "kb" => (Storage, "kB", 1e3, 0.0),
+        "mb" => (Storage, "MB", 1e6, 0.0),
+        "gb" => (Storage, "GB", 1e9, 0.0),
+        "tb" => (Storage, "TB", 1e12, 0.0),
+        "kib" => (Storage, "KiB", 1024.0, 0.0),
+        "mib" => (Storage, "MiB", 1_048_576.0, 0.0),
+        "gib" => (Storage, "GiB", 1_073_741_824.0, 0.0),
+        "tib" => (Storage, "TiB", 1_099_511_627_776.0, 0.0),
+        "px" => (Typography, "px", 1.0, 0.0),
+        "rem" => (Typography, "rem", 16.0, 0.0),
+        "em" => (Typography, "em", 16.0, 0.0),
+        "pt" => (Typography, "pt", 4.0 / 3.0, 0.0),
+        _ => return None,
+    };
+    Some(Unit {
+        domain,
+        symbol,
+        scale,
+        zero,
+    })
+}
+
+pub fn evaluate_unit_conversion(query: &str) -> Option<UnitConversion> {
+    let query = query.trim();
+    let lower = query.to_ascii_lowercase();
+    // Read word separators from the right so "12 in in ft" keeps the source inch.
+    let (source, target) =
+        if let Some(pair) = lower.split_once("->").or_else(|| lower.split_once('=')) {
+            pair
+        } else {
+            let (head, target) = lower.rsplit_once(char::is_whitespace)?;
+            let (source, separator) = head.trim_end().rsplit_once(char::is_whitespace)?;
+            if !matches!(separator, "to" | "in") {
+                return None;
+            }
+            (source, target)
+        };
+    let source = source.trim_end();
+    let number = source.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let from = lookup_unit(&source[number.len()..])?;
+    let to = lookup_unit(target.trim())?;
+    let value = number.trim_end().parse::<f64>().ok()?;
+    if from.domain != to.domain || !value.is_finite() {
+        return None;
+    }
+    let converted = (value - from.zero) * (from.scale / to.scale) + to.zero;
+    if !converted.is_finite() {
+        return None;
+    }
+    let result = if converted == 0.0 {
+        "0".to_owned()
+    } else if converted.abs() < 0.0001 {
+        let formatted = format!("{converted:.4e}");
+        let (mantissa, exponent) = formatted.split_once('e')?;
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        format!("{mantissa}e{exponent}")
+    } else {
+        format!("{converted:.4}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    Some(UnitConversion {
+        display: format!("{result} {}", to.symbol),
+        copy_value: result,
+        subtitle: format!("{query}  •  Press Enter to copy result"),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightCommandKind {
+    Sleep,
+    Lock,
+    Restart,
+    Shutdown,
+    EmptyRecycleBin,
+    OpenSettings,
+    OpenControlCenter,
+    OpenSystemMonitor,
+    ToggleKeepAwake,
+    ToggleDnd,
+    StartColorPicker,
+    StartRegionSnip,
+    StartTextExtract,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightCommandMatch {
+    pub kind: SpotlightCommandKind,
+    pub title: String,
+    pub subtitle: String,
+}
+
+pub fn match_spotlight_commands(query: &str) -> Vec<SpotlightCommandMatch> {
+    use SpotlightCommandKind::*;
+    let query = query.trim();
+    if query.chars().nth(1).is_none() {
+        return Vec::new();
+    }
+    let query = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let commands: &[(SpotlightCommandKind, &str, &str, &[&str])] = &[
+        (Sleep, "Sleep", "Put this PC to sleep", &["sleep"]),
+        (Lock, "Lock", "Lock this PC", &["lock", "lock pc"]),
+        (
+            Restart,
+            "Restart",
+            "Restart this PC",
+            &["restart", "reboot"],
+        ),
+        (
+            Shutdown,
+            "Shut Down",
+            "Turn off this PC",
+            &["shutdown", "shut down", "power off"],
+        ),
+        (
+            EmptyRecycleBin,
+            "Empty Recycle Bin",
+            "Permanently delete recycled items",
+            &["empty bin", "empty recycle bin", "empty trash"],
+        ),
+        (
+            OpenSettings,
+            "Settings",
+            "Open ChalzDock settings",
+            &["settings"],
+        ),
+        (
+            OpenControlCenter,
+            "Control Center",
+            "Open Control Center",
+            &["control center"],
+        ),
+        (
+            OpenSystemMonitor,
+            "System Monitor",
+            "View system performance",
+            &["system monitor"],
+        ),
+        (
+            ToggleKeepAwake,
+            "Keep Awake",
+            "Toggle Keep Awake",
+            &["keep awake", "caffeine"],
+        ),
+        (
+            ToggleDnd,
+            "Do Not Disturb",
+            "Toggle Do Not Disturb",
+            &["dnd", "do not disturb", "focus"],
+        ),
+        (
+            StartColorPicker,
+            "Color Picker",
+            "Pick a color from the screen",
+            &["color picker"],
+        ),
+        (
+            StartRegionSnip,
+            "Region Snip",
+            "Capture part of the screen",
+            &["snip", "screenshot"],
+        ),
+        (
+            StartTextExtract,
+            "Extract Text",
+            "Copy text from the screen",
+            &["ocr", "extract text"],
+        ),
+    ];
+    commands
+        .iter()
+        .filter(|(kind, _, _, aliases)| match kind {
+            Sleep | Lock | Restart | Shutdown | EmptyRecycleBin => {
+                aliases.contains(&query.as_str())
+            }
+            OpenSettings | OpenControlCenter | OpenSystemMonitor | ToggleKeepAwake | ToggleDnd
+            | StartColorPicker | StartRegionSnip | StartTextExtract => {
+                aliases.iter().any(|alias| alias.contains(&query))
+            }
+        })
+        .map(|&(kind, title, subtitle, _)| SpotlightCommandMatch {
+            kind,
+            title: title.to_owned(),
+            subtitle: subtitle.to_owned(),
+        })
+        .collect()
 }
 
 /// Safe pure-Rust arithmetic evaluator for Spotlight (`+ - * / % ( )` and decimals).
@@ -874,6 +1450,218 @@ impl<'a> MathParser<'a> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    fn assert_conversions(cases: &[(&str, &str)]) {
+        for &(query, expected) in cases {
+            let result = evaluate_unit_conversion(query).unwrap_or_else(|| panic!("{query}"));
+            assert_eq!(result.display, expected, "{query}");
+            assert_eq!(
+                result.copy_value,
+                expected.split_once(' ').unwrap().0,
+                "{query}"
+            );
+            assert!(result.subtitle.contains(query.trim()));
+        }
+    }
+
+    #[test]
+    fn conversion_length_supports_aliases_and_unambiguous_inches() {
+        assert_conversions(&[
+            ("10km to mi", "6.2137 mi"),
+            ("  1 MILE   IN   yards  ", "1760 yd"),
+            ("3 feet -> inches", "36 in"),
+            ("12 in in ft", "1 ft"),
+            ("1inch=mm", "25.4 mm"),
+            ("1 foot to cm", "30.48 cm"),
+            ("1 yard to m", "0.9144 m"),
+            ("1760 yd to miles", "1 mi"),
+            ("-.00001m to km", "-1e-8 km"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_mass_rounds_to_four_decimals_and_trims_zeroes() {
+        assert_conversions(&[
+            ("1kg to lbs", "2.2046 lb"),
+            ("1 lb = g", "453.5924 g"),
+            ("16oz->lb", "1 lb"),
+            ("500mg in g", "0.5 g"),
+            (".5 lbs to oz", "8 oz"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_temperature_applies_offsets_in_both_directions() {
+        assert_conversions(&[
+            ("32 c in f", "89.6 °F"),
+            ("-40 f to c", "-40 °C"),
+            ("32 Fahrenheit to Kelvin", "273.15 K"),
+            ("-273.15 Celsius = k", "0 K"),
+            ("0K -> fahrenheit", "-459.67 °F"),
+            ("273.15K to celsius", "0 °C"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_storage_distinguishes_decimal_and_binary_prefixes() {
+        assert_conversions(&[
+            ("2048 mb to gb", "2.048 GB"),
+            ("1TB to GB", "1000 GB"),
+            ("1 TiB to GiB", "1024 GiB"),
+            ("1 GiB to MB", "1073.7418 MB"),
+            ("1 gb in mib", "953.6743 MiB"),
+            ("1kib to bytes", "1024 B"),
+            ("1000b to KB", "1 kB"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_preserves_small_nonzero_display_and_copy_values() {
+        assert_conversions(&[
+            ("1 B to GB", "1e-9 GB"),
+            ("1 B to TB", "1e-12 TB"),
+            ("1 B to GiB", "9.3132e-10 GiB"),
+            ("-1 B to GB", "-1e-9 GB"),
+            ("0.0001 m to m", "0.0001 m"),
+            ("-0 m to m", "0 m"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_typography_uses_sixteen_pixel_em_and_rem() {
+        assert_conversions(&[
+            ("24 px to rem", "1.5 rem"),
+            ("1em to pt", "12 pt"),
+            ("12 pt in px", "16 px"),
+            ("1rem=em", "1 em"),
+        ]);
+    }
+
+    #[test]
+    fn conversion_rejects_invalid_queries_and_nonfinite_results() {
+        for query in [
+            "",
+            "to",
+            "km to mi",
+            "10 km",
+            "10 km to kg",
+            "1 px to mm",
+            "1 gb to g",
+            "1 c in cm",
+            "10 km as mi",
+            "1 ft to unknown",
+            "1 in to in extra",
+            "1..2m to cm",
+            "1m=cm=mm",
+            "1 km to 🐈",
+            "NaN m to km",
+            "-inf g to kg",
+            "1e999 m to km",
+            "1e308 tb to b",
+        ] {
+            assert_eq!(evaluate_unit_conversion(query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn spotlight_commands_match_each_alias_once() {
+        use SpotlightCommandKind::*;
+        for (query, kind) in [
+            ("sleep", Sleep),
+            ("lock", Lock),
+            ("lock pc", Lock),
+            ("restart", Restart),
+            ("reboot", Restart),
+            ("shutdown", Shutdown),
+            ("shut down", Shutdown),
+            ("power off", Shutdown),
+            ("empty bin", EmptyRecycleBin),
+            ("empty recycle bin", EmptyRecycleBin),
+            ("empty trash", EmptyRecycleBin),
+            ("  EMPTY  Recycle\tBIN  ", EmptyRecycleBin),
+            ("settings", OpenSettings),
+            ("control center", OpenControlCenter),
+            ("system monitor", OpenSystemMonitor),
+            ("keep awake", ToggleKeepAwake),
+            ("caffeine", ToggleKeepAwake),
+            ("dnd", ToggleDnd),
+            ("do not disturb", ToggleDnd),
+            ("focus", ToggleDnd),
+            ("color picker", StartColorPicker),
+            ("snip", StartRegionSnip),
+            ("screenshot", StartRegionSnip),
+            ("ocr", StartTextExtract),
+            ("extract text", StartTextExtract),
+        ] {
+            let results = match_spotlight_commands(query);
+            assert_eq!(results.len(), 1, "{query}");
+            assert_eq!(results[0].kind, kind, "{query}");
+            assert!(!results[0].title.is_empty() && !results[0].subtitle.is_empty());
+        }
+    }
+
+    #[test]
+    fn power_and_recycle_commands_reject_partial_aliases_and_extra_words() {
+        use SpotlightCommandKind::*;
+        for query in [
+            "re",
+            "em",
+            "sh",
+            "sl",
+            "lo",
+            "  REB  ",
+            "recy",
+            "bin",
+            "empty recycle",
+            "shut",
+            "power",
+            "sleep now",
+            "restart later",
+            "empty trash now",
+        ] {
+            assert!(
+                !match_spotlight_commands(query).iter().any(|row| matches!(
+                    row.kind,
+                    Sleep | Lock | Restart | Shutdown | EmptyRecycleBin
+                )),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn spotlight_commands_match_prefixes_and_words_without_one_letter_noise() {
+        use SpotlightCommandKind::*;
+        for (query, kind) in [
+            ("  SET  ", OpenSettings),
+            ("  SYSTEM   mo", OpenSystemMonitor),
+            ("pick", StartColorPicker),
+            ("awake", ToggleKeepAwake),
+            ("ffei", ToggleKeepAwake),
+            ("do", ToggleDnd),
+            ("disturb", ToggleDnd),
+        ] {
+            let results = match_spotlight_commands(query);
+            assert_eq!(results.len(), 1, "{query}");
+            assert_eq!(results[0].kind, kind);
+        }
+        let shared = match_spotlight_commands("co");
+        assert_eq!(shared.len(), 2);
+        assert!(shared.iter().any(|row| row.kind == OpenControlCenter));
+        assert!(shared.iter().any(|row| row.kind == StartColorPicker));
+        for query in [
+            "",
+            " ",
+            " s ",
+            "é",
+            "ocra",
+            "boot",
+            "reboot later",
+            "kill app",
+        ] {
+            assert!(match_spotlight_commands(query).is_empty(), "{query}");
+        }
+    }
 
     #[test]
     fn entries_version_advances_after_scan_even_when_empty() {
@@ -1170,5 +1958,92 @@ mod tests {
                 results.iter().map(|e| (&e.name, &e.target)).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn distinct_same_name_shortcuts_persist_independent_start_pin_state_across_reload_reset_and_rescan() {
+        let make_dock_item = |id: &str, name: &str, target: &str| DockAppItem {
+            id: id.into(),
+            name: name.into(),
+            launch_target: target.into(),
+            exe_path: target.into(),
+            package_family: None,
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            hwnds: Vec::new(),
+            window_titles: Vec::new(),
+            icon: None,
+        };
+
+        let term_a = make_dock_item("pin:term_a", "Terminal", r"C:\ToolsA\Terminal.exe");
+        let term_b = make_dock_item("pin:term_b", "Terminal", r"C:\ToolsB\Terminal.exe");
+        let dock_pinned = vec![term_a.clone(), term_b.clone()];
+
+        // Both distinct same-name apps start pinned independently without conflation
+        let cat = AppCatalog::build_initial(&dock_pinned, &[], &[]);
+        assert!(cat.is_start_pinned(&term_a));
+        assert!(cat.is_start_pinned(&term_b));
+
+        // Unpin only Terminal A; Terminal B must remain pinned
+        cat.set_start_pinned(&term_a, false);
+        assert!(!cat.is_start_pinned(&term_a));
+        assert!(cat.is_start_pinned(&term_b));
+
+        // Reload with persisted target-scoped unpin key keeps A unpinned and B pinned
+        let key_a = stable_start_pin_key(&term_a.id, &term_a.launch_target, &term_a.name);
+        let reloaded = AppCatalog::build_initial(&dock_pinned, &[], std::slice::from_ref(&key_a));
+        assert!(!reloaded.is_start_pinned(&term_a));
+        assert!(reloaded.is_start_pinned(&term_b));
+
+        // Background rescan returning both same-name shortcuts preserves both entries & pin states
+        let handle = reloaded.spawn_scan(move || {
+            vec![
+                AppEntry {
+                    id: r"lnk:c:\toolsa\terminal.exe".into(),
+                    name: "Terminal".into(),
+                    subtitle: "Application".into(),
+                    target: r"C:\ToolsA\Terminal.exe".into(),
+                    is_pinned: false,
+                    is_system: false,
+                    name_lower: "terminal".into(),
+                    subtitle_lower: "application".into(),
+                },
+                AppEntry {
+                    id: r"lnk:c:\toolsb\terminal.exe".into(),
+                    name: "Terminal".into(),
+                    subtitle: "Application".into(),
+                    target: r"C:\ToolsB\Terminal.exe".into(),
+                    is_pinned: false,
+                    is_system: false,
+                    name_lower: "terminal".into(),
+                    subtitle_lower: "application".into(),
+                },
+            ]
+        });
+        handle.join().unwrap();
+        assert!(!reloaded.is_start_pinned(&term_a));
+        assert!(reloaded.is_start_pinned(&term_b));
+        let terminals: Vec<_> = reloaded
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.name == "Terminal")
+            .collect();
+        assert_eq!(terminals.len(), 2, "both distinct same-name shortcuts must coexist");
+
+        // Ambiguous legacy bare name ("terminal") does not conflate two distinct same-name apps
+        let legacy_ambiguous = AppCatalog::build_initial(&dock_pinned, &[], &["terminal".into()]);
+        assert!(legacy_ambiguous.is_start_pinned(&term_a));
+        assert!(legacy_ambiguous.is_start_pinned(&term_b));
+
+        // Unambiguous legacy bare name still works for a single unique app
+        let single_dock = vec![term_a.clone()];
+        let legacy_unique = AppCatalog::build_initial(&single_dock, &[], &["terminal".into()]);
+        assert!(!legacy_unique.is_start_pinned(&term_a));
+
+        // Reset clears custom overrides and restores both default Dock-pinned Start entries
+        let reset = AppCatalog::build_initial(&dock_pinned, &[], &[]);
+        assert!(reset.is_start_pinned(&term_a));
+        assert!(reset.is_start_pinned(&term_b));
     }
 }

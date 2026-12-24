@@ -8,25 +8,13 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen,
     WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE,
 };
 
-#[derive(Debug)]
-pub struct HttpResponse {
-    pub status: u32,
-    pub body: String,
-}
-
-/// Resolve an HTTP(S) proxy from the conventional environment variables.
-/// WinHTTP's AUTOMATIC_PROXY only reads the WinINET/system proxy settings and
-/// ignores HTTP_PROXY/HTTPS_PROXY, so in environments that rely on an env proxy
-/// (e.g. a local forwarding proxy) every request would otherwise fail. Returns
-/// the `host:port` form WinHttpOpen expects, stripping any `http://` scheme and
-/// trailing path. HTTPS_PROXY wins over HTTP_PROXY.
+/// Resolve HTTP(S) proxy from conventional environment variables.
 fn env_proxy() -> Option<String> {
     let raw = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
         .into_iter()
@@ -44,14 +32,15 @@ fn parse_proxy_value(raw: &str) -> Option<String> {
     } else if let Some(rest) = s.strip_prefix("https://") {
         s = rest;
     }
-    // Drop credentials and any path/query, keep only host:port.
     let authority = s.split('/').next().unwrap_or(s);
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.is_empty() {
-        None
-    } else {
-        Some(host_port.to_string())
-    }
+    if host_port.is_empty() { None } else { Some(host_port.to_string()) }
+}
+
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u32,
+    pub body: String,
 }
 
 /// Zero-dependency native Windows HTTPS client via WinHTTP (uses OS TLS & proxy automatically).
@@ -144,24 +133,6 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(contents.unwrap(), b"original");
     }
-
-    #[test]
-    fn parse_proxy_value_supports_scheme_credentials_and_path() {
-        assert_eq!(
-            parse_proxy_value("http://127.0.0.1:54788").as_deref(),
-            Some("127.0.0.1:54788")
-        );
-        assert_eq!(
-            parse_proxy_value("https://user:pass@proxy.example.com:8080").as_deref(),
-            Some("proxy.example.com:8080")
-        );
-        assert_eq!(
-            parse_proxy_value("  127.0.0.1:7897  ").as_deref(),
-            Some("127.0.0.1:7897")
-        );
-        assert_eq!(parse_proxy_value(""), None);
-        assert_eq!(parse_proxy_value("   "), None);
-    }
 }
 
 struct InternetHandle(*mut c_void);
@@ -240,20 +211,13 @@ fn open_response(
             .chain([0])
             .collect();
 
-        // Prefer an explicit env proxy when present (WinHTTP ignores HTTP(S)_PROXY
-        // under AUTOMATIC_PROXY); otherwise fall back to the system/proxy auto-detection.
-        let proxy = env_proxy();
-        let proxy_w: Vec<u16> = proxy
-            .as_deref()
-            .map(|p| p.encode_utf16().chain([0]).collect())
-            .unwrap_or_default();
-        let session = if let Some(ref proxy) = proxy {
-            let _ = proxy;
+        let session = if let Some(proxy) = env_proxy() {
+            let proxy_wide: Vec<u16> = proxy.encode_utf16().chain(std::iter::once(0)).collect();
             InternetHandle::new(
                 WinHttpOpen(
                     w!("ChalzDock/1.0"),
                     WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-                    PCWSTR(proxy_w.as_ptr()),
+                    PCWSTR(proxy_wide.as_ptr()),
                     PCWSTR::null(),
                     0,
                 ),

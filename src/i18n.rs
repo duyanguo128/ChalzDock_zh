@@ -824,7 +824,7 @@ const TABLE: &[Pair] = &[
     ("{} providers", "{} 家服务商"),
     ("Balance & quota", "余额与额度"),
     ("No balance API for this provider", "该服务商暂未提供余额查询接口"),
-    ("Live balance providers hint", "可直查余额：智谱 GLM / DeepSeek / Kimi / 阶跃星辰 / MiniMax / OpenRouter"),
+    ("Live balance providers hint", "可直查余额：智谱清言 / DeepSeek / Kimi / 阶跃星辰 / MiniMax / 硅基流动"),
     ("Add watchlist stocks", "批量添加自选股"),
     ("Comma-separated codes, Chinese names or pinyin initials", "逗号分隔代码、中文名或拼音首字母"),
     ("Stock codes / names", "股票代码 / 名称 / 首字母"),
@@ -908,7 +908,7 @@ const TABLE: &[Pair] = &[
     ("Waiting for network connection...", "等待网络连接…"),
     ("Codex usage temporarily unavailable.", "Codex 用量暂时不可用。"),
     ("SiliconFlow", "硅基流动"),
-    ("Zhipu GLM", "智谱 GLM"),
+    ("Zhipu GLM", "智谱清言"),
     ("DeepSeek", "DeepSeek 深度求索"),
     ("Moonshot Kimi", "月之暗面 Kimi"),
     ("Qwen DashScope", "通义千问 / 百炼"),
@@ -1183,6 +1183,400 @@ const TABLE: &[Pair] = &[
     ("Loop one", "单曲循环"),
     ("Shuffle", "随机播放"),
     ("Paused", "已暂停"),
+    ("Acc 1", "账户 1"),
+    ("Acc 2", "账户 2"),
+    ("Acc 3", "账户 3"),
+    ("Screen Time", "屏幕使用时间"),
+    ("Media Player", "媒体播放器"),
+    ("QR Drop", "二维码快传"),
+    ("Clipboard busy · Shelf full", "剪贴板忙碌 · 置物架已满"),
+    ("Copied · Shelf full (unpin to save)", "已复制 · 置物架已满（取消固定以释放）"),
+    ("KILL", "结束进程"),
+    ("Power rate", "充放电功率"),
+    ("Focus mode", "专注模式"),
+    ("Follow Dock", "跟随 Dock"),
+    ("Always", "始终"),
+    ("Activity", "活动"),
+    ("PiP Topmost", "画中画置顶"),
+    ("Active App", "当前应用"),
+    ("Previous App", "上一个应用"),
+    ("Pinned to ChalzDock Start", "已固定到 ChalzDock 开始菜单"),
+    ("Custom", "自定义"),
+    ("Copy Failed", "复制失败"),
+    ("Snip Not Saved", "截图未保存"),
+    ("Text Copy Failed", "文字复制失败"),
+    ("Update available", "有可用更新"),
+    ("Extend", "扩展"),
+    ("Clipboard", "剪贴板"),
+    ("Snap", "贴靠"),
+    ("Projects", "项目"),
+    ("Yesterday", "昨天"),
+    ("Clean Sans", "简洁无衬线"),
+    ("Mono", "等宽"),
+    ("Editorial", "编辑体"),
+    ("Dot Matrix", "点阵"),
+    ("Marquee", "跑马灯"),
+    ("Static", "静态"),
+    ("None", "无"),
+    ("Target", "目标"),
+    ("Headphones", "耳机"),
+    ("Coffee", "咖啡"),
+    ("Flame", "火焰"),
+    ("Phone", "电话"),
+    ("Moon", "月亮"),
+    ("Bolt", "闪电"),
+    ("Bell Off", "关闭铃声"),
+    ("Platinum", "铂金"),
+    ("Rose", "玫瑰"),
+    ("Sky", "天蓝"),
+    ("Alerts", "提醒"),
+    ("Timer", "计时器"),
+    ("Stats", "统计"),
+    ("Convert", "转换"),
+    ("Ticker", "状态条"),
+    ("Stock", "自选股"),
+    ("Hub", "枢纽"),
+    ("API Key Providers", "API Key 服务商"),
+    ("Click + to add API Key for 24 providers", "点击 + 添加国内服务商 API Key（智谱清言置顶）"),
+    ("+ Add", "+ 添加"),
+    ("Account 1", "账户 1"),
+    ("Account 2", "账户 2"),
+    ("Account 3", "账户 3"),
+    ("Session", "会话"),
+    ("Weekly limit", "每周限额"),
+    ("WEEKLY QUOTA", "每周额度"),
+    ("Monthly credits", "月度额度"),
+    ("MONTHLY CREDITS", "月度额度"),
+    ("QUOTA", "额度"),
+    ("Charge rate", "充电功率"),
+    ("Charging status", "充电状态"),
+    ("Current capacity", "当前容量"),
+    ("Full charge", "满充容量"),
+    ("Design capacity", "设计容量"),
+    ("Voltage", "电压"),
+    ("Cycle count", "循环次数"),
+    ("Full", "满电"),
+    ("Plugged in", "已接通电源"),
+    ("Relative", "相对"),
+    ("CPU HISTORY", "CPU 历史"),
+    ("MEMORY HISTORY", "内存历史"),
+    ("NETWORK HISTORY", "网络历史"),
+    ("DISK HISTORY", "磁盘历史"),
+    ("HUMIDITY", "湿度"),
+    ("Live captions", "实时字幕"),
+    ("DISPLAYS", "显示器"),
+    ("Laptop", "笔记本"),
+    ("Copy", "复制"),
+    ("Image", "图像"),
+    ("Captured", "已捕获"),
+    ("Sending", "发送中"),
+    ("Receiving", "接收中"),
+    ("Staged", "待发送"),
+    ("Settings saved", "设置已保存"),
+    ("DOCK ELEMENTS", "Dock 元素"),
+    ("ISLAND HUB MODULES", "灵动岛枢纽模块"),
+    ("Visibility", "可见性"),
+    ("Command", "命令"),
+    ("Quick Tool", "快捷工具"),
+    ("Web", "网页"),
+    ("Docs", "文档"),
+    ("Freed", "已释放"),
+    ("Empty Recycle Bin", "清空回收站"),
+    ("Run as Administrator", "以管理员身份运行"),
+    ("Pin to ChalzDock Start", "固定到 ChalzDock 开始菜单"),
+    ("Unpin from ChalzDock Start", "从 ChalzDock 开始菜单取消固定"),
+    ("Could Not Save", "无法保存"),
+    ("Invalid Save Folder", "无效的保存目录"),
+    ("Could Not Save Settings", "无法保存设置"),
+    ("Settings could not be written to disk.", "设置无法写入磁盘。"),
+    ("Conversion worker unavailable", "转换工作线程不可用"),
+    ("Conversion cancelled", "转换已取消"),
+    ("File exceeds the 50 MB limit", "文件超过 50 MB 限制"),
+    ("Windows PDF rendering is unavailable", "此 Windows 版本不支持 PDF 渲染"),
+    ("Windows PDF rendering is unavailable on this Windows build", "此 Windows 版本不支持 PDF 渲染"),
+    ("Strip EXIF", "移除 EXIF"),
+    ("JPG · PNG · PDF", "JPG · PNG · PDF"),
+    ("Quality", "质量"),
+    ("Add or drop up to 12 images / PDFs", "添加或拖入最多 12 个图片 / PDF"),
+    ("Pick image format for PDF", "选择 PDF 的图像格式"),
+    ("PDFs require image output", "PDF 需要图像输出格式"),
+    ("Install HEIF Extension", "安装 HEIF 扩展"),
+    ("Start Receive", "开始接收"),
+    ("Start Receive Instead", "改为开始接收"),
+    ("Stop Session", "停止会话"),
+    ("Start QR", "启动二维码"),
+    ("Scan with phone camera", "用手机相机扫码"),
+    ("Same Wi-Fi · No app needed", "同一 Wi-Fi · 无需安装应用"),
+    ("QR Drop Unavailable", "二维码快传不可用"),
+    ("Drop any files here or click +", "拖入文件或点击 +"),
+    ("Up to 12 files · Photos, videos, ZIPs, docs", "最多 12 个文件 · 图片、视频、ZIP、文档"),
+    ("Waiting for files from your phone…", "正在等待手机发送文件…"),
+    ("No app or cables needed — scan the QR code.", "无需应用或数据线，扫码即可传输。"),
+    ("All Hub modules hidden", "枢纽模块已全部隐藏"),
+    ("Click to open Settings → Widgets and enable modules.", "点击打开设置 → 小组件以启用模块。"),
+    ("No battery detected on this Windows device.", "未检测到此 Windows 设备的电池。"),
+    ("CONNECTED DEVICES", "已连接设备"),
+    ("BATTERY LEVEL", "电量"),
+    ("BATTERY HEALTH", "电池健康"),
+    ("Battery levels (last 7 days)", "近 7 天电量曲线"),
+    ("Collecting 7-day history...", "正在收集 7 天历史..."),
+    ("Screen Time paused", "屏幕使用时间已暂停"),
+    ("Resume Tracking", "恢复统计"),
+    ("Unlocks", "解锁次数"),
+    ("App switches", "应用切换"),
+    ("Longest focus", "最长专注"),
+    ("MOST USED", "最常使用"),
+    ("Tracking paused", "统计已暂停"),
+    ("No apps recorded yet", "暂无应用记录"),
+    ("Collecting live telemetry...", "正在收集实时遥测..."),
+    ("PEAK HOURS", "高峰时段"),
+    ("ENERGY & LOAD", "能耗与负载"),
+    ("CPU Impact", "CPU 占用"),
+    ("Sampling active apps...", "正在采样活跃应用..."),
+    ("LIVE PREVIEW", "实时预览"),
+    ("Pins a status banner & countdown on the top pill", "在顶部胶囊固定状态横幅与倒计时"),
+    ("Icon", "图标"),
+    ("Mood", "氛围"),
+    ("Font", "字体"),
+    ("Motion", "动效"),
+    ("Show", "显示"),
+    ("7-DAY FORECAST", "7 日预报"),
+    ("Daily forecast unavailable", "暂无每日预报"),
+    ("Type at least 2 characters to search any city", "至少输入 2 个字符搜索城市"),
+    ("Keep typing to search...", "继续输入以搜索..."),
+    ("No matching cities found", "未找到匹配城市"),
+    ("TODAY", "今日"),
+    ("Sign in to sync live session quota", "登录以同步实时会话额度"),
+    ("Messages", "消息"),
+    ("Tool calls", "工具调用"),
+    ("No runs yet today", "今日暂无运行记录"),
+    ("No unlocks yet", "暂无解锁记录"),
+    ("Active · Indefinite", "生效中 · 无期限"),
+    ("Update v1.4.1 ready", "更新 v1.4.1 已就绪"),
+    ("Click to install", "点击安装"),
+    ("Original executable restored and relaunched", "已恢复原程序并重新启动"),
+    ("Discord is using your mic", "Discord 正在使用麦克风"),
+    ("Discord · Input silenced", "Discord · 输入已静音"),
+    ("Discord · Using Mic", "Discord · 正在使用麦克风"),
+    ("Discord · Mic Muted", "Discord · 麦克风已静音"),
+    (r#"Search Baidu for "{}""#, "百度搜索 “{}”"),
+    ("On battery", "使用电池"),
+    ("AI Chat", "AI 对话"),
+    ("OpenAI-compatible model · DeepSeek / Doubao / Qwen / Kimi", "OpenAI 兼容模型 · DeepSeek / 豆包 / 通义 / Kimi"),
+    ("API Base URL", "接口地址"),
+    ("Model", "模型名"),
+    ("Only https:// or localhost http:// is allowed to protect your API Key.", "仅允许 https:// 或本机 http://，以保护您的 API Key。"),
+    ("Send", "发送"),
+    // 1.9.2 Home Hub 卡片副标题与状态文案
+    ("Idle", "空闲"),
+    ("Updating...", "更新中..."),
+    ("Offline", "离线"),
+    ("Saved", "已保存"),
+    ("IMG \u{00B7} PDF", "图片 \u{00B7} PDF"),
+    ("Drop or copy", "拖入或复制"),
+    ("1 item", "1 个项目"),
+    ("Focus", "专注"),
+    ("Clear", "无"),
+    ("Custom pill banner", "自定义胶囊横幅"),
+    ("Web & URLs", "网页与链接"),
+    ("Paused", "已暂停"),
+    ("AC Power", "电源供电"),
+    ("0m today", "今日 0 分钟"),
+    ("1 new", "1 条新通知"),
+    ("Process ended.", "已结束进程"),
+    ("Could not end process (elevated).", "无法结束进程（需管理员权限）"),
+    ("{} memos", "{} 条备忘"),
+    ("Add a memo", "添加备忘"),
+    ("{} up · {} down", "涨 {} · 跌 {}"),
+    // ===== 天气页（1.9.2 原生 v2 展开页残留英文） =====
+    ("Choose City", "选择城市"),
+    ("FEELS LIKE", "体感温度"),
+    ("WIND", "风"),
+    ("UV", "紫外线"),
+    ("Fetching local forecast...", "正在获取本地天气预报…"),
+    ("Weather unavailable offline — tap refresh or pick a city", "离线，天气不可用 — 点击刷新或选择城市"),
+    ("No weather data yet", "暂无天气数据"),
+    ("Refreshing...", "刷新中…"),
+    ("Updated just now", "刚刚更新"),
+    ("Hourly forecast outdated · Click to refresh", "逐小时预报已过期 · 点击刷新"),
+    ("Hourly forecast unavailable", "暂无逐小时预报"),
+    ("Sunrise", "日出"),
+    ("Low", "低"),
+    ("Moderate", "中等"),
+    ("High", "高"),
+    ("Very High", "很高"),
+    ("Extreme", "极高"),
+    ("km/h", "公里/时"),
+    ("mph", "英里/时"),
+    ("AI SERVICE", "AI 服务"),
+    ("Only configured", "仅常用"),
+    ("Click a provider above to enter its API Key", "点击上方服务商即可输入 API Key"),
+    ("All domestic", "全部国内"),
+    // AI 页（原生 1.9.2 样式）
+    ("TOKENS", "令牌数"),
+    ("PROMPTS", "对话数"),
+    ("TOOL CALLS", "工具调用"),
+    ("SPEND", "花费"),
+    ("Recent usage", "近期用量"),
+    ("API-equivalent", "折合 API 费用"),
+    ("1 session", "1 个会话"),
+    ("1 run", "1 次运行"),
+    ("Quota unavailable", "额度不可用"),
+    ("Sign in to sync live session quota", "登录以同步实时会话额度"),
+    ("Account", "账户"),
+    ("1D", "1天"),
+    ("7D", "7天"),
+    ("1M", "30天"),
+    ("1Y", "1年"),
+
+    // ===== 设置页遗漏项 =====
+    ("Follow Display", "跟随显示器"),
+    ("App Badges", "应用角标"),
+    ("Click Multi-Window Exposé", "点击多窗口调度"),
+    ("Battery Health", "电池健康"),
+    ("Browse", "浏览"),
+    ("Start Button", "开始按钮"),
+    ("File Converter", "文件转换"),
+    ("Status Ticker", "状态滚动条"),
+    ("LANGUAGE & TIMER", "语言与定时器"),
+    ("Language", "语言"),
+    ("Hide unused elements to compact your Dock and Island Hub.", "隐藏未使用的元素，让 Dock 坞栏和灵动岛中心更紧凑。"),
+    ("Reset", "重置"),
+    ("Merge", "合并"),
+    ("Mode", "模式"),
+    ("DISPLAY MODE", "显示模式"),
+    ("PC", "仅本机"),
+    ("2nd", "仅副屏"),
+    ("Detecting displays...", "正在检测显示器…"),
+    ("No displays detected", "未检测到显示器"),
+    ("Duplicate", "复制"),
+    ("PC Only", "仅本机屏幕"),
+    ("2nd Only", "仅第二屏幕"),
+    // 自动清理（Scan）分类与按钮
+    ("Education", "教育"),
+    ("Dev", "开发"),
+    ("Creative", "创意"),
+    ("Comms", "通讯"),
+    ("Gaming", "游戏"),
+    ("Edu", "教育"),
+    ("Art", "创意"),
+    ("Chat", "聊天"),
+    ("Game", "游戏"),
+    ("Replace", "替换"),
+    ("Scan", "扫描"),
+    ("Quick Pin", "快速固定"),
+    ("Pick categories to scan (max 10)", "选择要扫描的分类（最多 10 项）"),
+    // 其他界面遗漏项
+    ("Chemistry", "化学类型"),
+    ("Discharge rate", "放电速率"),
+    ("Discharging", "放电中"),
+    ("Fully charged", "已充满"),
+    ("Plugged in (idle)", "已接通电源（空闲）"),
+    ("Plugged in · Full", "已接通电源 · 已充满"),
+    ("Charging on AC", "交流电源充电中"),
+    ("BATTERY", "电池"),
+    ("DISK", "磁盘"),
+    ("NETWORK", "网络"),
+    ("POWER", "电源"),
+    ("Collecting...", "正在收集…"),
+    ("Cool", "凉爽"),
+    ("Warm", "温热"),
+    ("Highest load", "最高负载"),
+    ("Check errors in queue", "检查队列中的错误"),
+    ("Click to browse", "点击浏览"),
+    ("Converting...", "正在转换…"),
+    ("Drop files here", "将文件拖到此处"),
+    ("Export failed", "导出失败"),
+    ("Exporting...", "正在导出…"),
+    ("Pin for drag & copy", "固定以便拖拽和复制"),
+    ("Send to phone over Wi-Fi", "通过 Wi-Fi 发送到手机"),
+    ("Shelf:", "暂存架："),
+    ("Click Start QR to share", "点击“启动二维码”开始分享"),
+    ("Click below for a fresh QR", "点击下方刷新二维码"),
+    ("Drop files or click + Add", "拖入文件或点击 + 添加"),
+    ("Receive", "接收"),
+    ("Receive paused", "接收已暂停"),
+    ("Share over local Wi-Fi", "通过本地 Wi-Fi 分享"),
+    ("Send · Receive", "发送 · 接收"),
+    ("Back in 5", "5 分钟后回来"),
+    ("Deep work", "深度工作"),
+    ("On a call", "通话中"),
+    ("Open File Location", "打开文件位置"),
+    ("Clipboard is empty", "剪贴板为空"),
+    ("No matching clips", "没有匹配的剪贴板内容"),
+    ("Search clipboard history...", "搜索剪贴板历史…"),
+    ("Force stop?", "强制退出？"),
+    ("Open App", "打开应用"),
+    ("Quit App", "退出应用"),
+    ("Windows Tray Menu", "Windows 托盘菜单"),
+    ("Run", "运行"),
+    ("Search apps, convert units, calculate, or commands...", "搜索应用、换算单位、计算或执行命令…"),
+    ("CONV", "换算"),
+    ("User", "用户"),
+    ("Productivity", "生产力"),
+    ("Social", "社交"),
+    ("Browsing", "浏览"),
+    ("Entertainment", "娱乐"),
+    ("Other", "其他"),
+    ("Day", "日"),
+    ("Week", "周"),
+    ("Month", "月"),
+    ("All", "全部"),
+    ("Text", "文本"),
+    ("Images", "图片"),
+    ("Orig", "原始"),
+    ("Default Music folder", "默认音乐文件夹"),
+    ("Downloads folder unavailable", "下载文件夹不可用"),
+    ("Add Images or PDFs to Convert", "添加要转换的图片或 PDF"),
+    ("Choose Converter Save Folder", "选择转换输出文件夹"),
+    ("Choose QR Drop Save Folder", "选择二维码接收保存文件夹"),
+    ("Select Files for QR Drop", "选择要发送的文件"),
+    ("Pin to", "固定到"),
+    ("Pinned to", "已固定到"),
+    ("Unpin from", "取消固定"),
+    ("Unpinned from", "已取消固定"),
+    ("Desktop · AC Power", "桌面设备 · 交流电源"),
+    ("1 wireless device", "1 个无线设备"),
+    ("Enter Paste  ·  Ctrl+Enter Copy  ·  Tab Filter  ·  Esc Close", "回车 粘贴  ·  Ctrl+回车 复制  ·  Tab 筛选  ·  Esc 关闭"),
+];
+
+/// 带 `{}` 占位的动态副标题模板：对已格式化好的字符串做首尾段匹配并回填。
+const HUB_TEMPLATES: &[(&str, &str)] = &[
+    ("{}% CPU \u{00B7} {}%", "{}% CPU \u{00B7} {}%"),
+    ("{} today", "今日 {}"),
+    ("{} queued", "{} 个待转换"),
+    ("{} items", "{} 个项目"),
+    ("{} unread", "{} 条未读"),
+    ("{} recent", "最近 {} 条"),
+    ("{} \u{00B7} Charging", "{} \u{00B7} 充电中"),
+    ("{} \u{00B7} Plugged", "{} \u{00B7} 已接通电源"),
+    ("{} \u{00B7} Battery", "{} \u{00B7} 电池供电"),
+    ("{} \u{00B7} Sign in", "{} \u{00B7} 登录"),
+    ("Working \u{00B7} {}", "进行中 \u{00B7} {}"),
+    ("{} new", "{} 条新通知"),
+    ("H:{}   L:{}", "最高 {}   最低 {}"),
+    ("{} \u{00B7} Feels like {} \u{00B7} Wind {}", "{} \u{00B7} 体感 {} \u{00B7} 风 {}"),
+    ("{} \u{00B7} Offline", "{} \u{00B7} 离线"),
+    ("{} output", "{} 输出"),
+    ("{} yesterday", "{} 昨日"),
+    ("{} sessions", "{} 个会话"),
+    ("{} runs", "{} 次运行"),
+    ("{} active \u{00B7} {} runs", "活跃 {} \u{00B7} {} 次运行"),
+    ("{} msg \u{00B7} {} tools", "{} 条消息 \u{00B7} {} 次工具调用"),
+    ("Sign in ({})", "登录（{}）"),
+    ("No local {} logs found yet \u{2014} quota still tracks below", "尚未发现本地 {} 日志 \u{2014} 下方仍会统计额度"),
+    ("No local {} logs found yet", "尚未发现本地 {} 日志"),
+    ("Update {} ready", "更新 {} 已就绪"),
+    ("Merge ({})", "合并（{}）"),
+    ("MATCHES \u{00B7} {} / {}", "匹配结果 \u{00B7} {} / {}"),
+    ("{}%  \u{00B7}  Hides in Fullscreen", "{}%  \u{00B7}  全屏时隐藏"),
+    ("{}%  \u{00B7}  Always Visible", "{}%  \u{00B7}  始终可见"),
+    ("{}%  \u{00B7}  {}  \u{00B7}  Dim {}%", "{}%  \u{00B7}  {}  \u{00B7}  暗化 {}%"),
+    ("Display mode failed (Win32 {})", "显示模式切换失败（Win32 {}）"),
+    ("Receiving {}", "正在接收 {}"),
+    ("Save to: {}", "保存到：{}"),
+    ("{} file staged", "已暂存 {} 个文件"),
+    ("{} files staged", "已暂存 {} 个文件"),
 ];
 
 /// 取当前语言下的文案。key 未收录时返回一个静态占位(英文原文的静态副本)。
@@ -1195,15 +1589,108 @@ pub fn tr(key: &str) -> &'static str {
             };
         }
     }
-    // 未收录的串:静态分配一份英文原文,保证返回值生命周期满足 &'static。
-    static FALLBACK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    FALLBACK.get_or_init(|| key.to_string()).as_str()
+    // 未收录的串:按 key 各自泄漏一份静态副本,避免所有未命中文案共享同一个占位串。
+    static FALLBACK: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
+    > = std::sync::OnceLock::new();
+    let mut map = FALLBACK
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&cached) = map.get(key) {
+        return cached;
+    }
+    let leaked: &'static str = Box::leak(key.to_owned().into_boxed_str());
+    map.insert(key.to_owned(), leaked);
+    leaked
 }
 
-/// 便捷宏:在源码里写 `tr!("Settings")` 即可。
-#[macro_export]
-macro_rules! tr {
-    ($key:expr) => {
-        $crate::i18n::tr($key)
-    };
+
+/// 绘制期本地化：按当前语言把英文界面文案替换为中文。
+/// 以 `Cow` 返回，未命中时零分配返回原文，避免改动上千处调用点。
+pub fn display(text: &str) -> std::borrow::Cow<'_, str> {
+    if current_lang() != Lang::Zh || text.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let mut m = std::collections::HashMap::with_capacity(TABLE.len());
+        for &(en, zh) in TABLE {
+            m.entry(en).or_insert(zh);
+        }
+        m
+    });
+    if let Some(&zh) = map.get(text) {
+        return std::borrow::Cow::Borrowed(zh);
+    }
+    // 带占位符的动态文案：对已格式化好的字符串按首尾锚点匹配模板并回填参数。
+    static TEMPLATES: std::sync::OnceLock<Vec<(Vec<&'static str>, Vec<&'static str>)>> =
+        std::sync::OnceLock::new();
+    let templates = TEMPLATES.get_or_init(|| {
+        let mut v: Vec<(Vec<&'static str>, Vec<&'static str>)> = HUB_TEMPLATES
+            .iter()
+            .map(|&(en, zh)| (en.split("{}").collect(), zh.split("{}").collect()))
+            .collect();
+        v.sort_by(|a, b| {
+            let sa = a.0[0].len() + a.0.last().unwrap().len();
+            let sb = b.0[0].len() + b.0.last().unwrap().len();
+            sb.cmp(&sa)
+        });
+        v
+    });
+    let mut best: Option<(usize, String)> = None;
+    for (pat, zh_parts) in templates {
+        let first = pat[0];
+        let last = *pat.last().unwrap();
+        if pat.len() < 2 || text.len() <= first.len() + last.len() {
+            continue;
+        }
+        if !text.starts_with(first) || !text.ends_with(last) {
+            continue;
+        }
+        let score = first.len() + last.len();
+        if best.as_ref().is_some_and(|(s, _)| score <= *s) {
+            continue;
+        }
+        let mut rest = &text[first.len()..text.len() - last.len()];
+        let mut args: Vec<&str> = Vec::with_capacity(pat.len() - 1);
+        let mut ok = true;
+        for seg in &pat[1..pat.len() - 1] {
+            if seg.is_empty() {
+                continue;
+            }
+            match rest.find(seg) {
+                Some(pos) => {
+                    args.push(&rest[..pos]);
+                    rest = &rest[pos + seg.len()..];
+                }
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        args.push(rest);
+        if args.iter().all(|a| a.is_empty()) {
+            continue;
+        }
+        let mut out = String::with_capacity(
+            zh_parts.iter().map(|s| s.len()).sum::<usize>() + text.len(),
+        );
+        for (i, seg) in zh_parts.iter().enumerate() {
+            out.push_str(seg);
+            if let Some(arg) = args.get(i) {
+                out.push_str(arg);
+            }
+        }
+        best = Some((score, out));
+    }
+    if let Some((_, out)) = best {
+        return std::borrow::Cow::Owned(out);
+    }
+    std::borrow::Cow::Borrowed(text)
 }

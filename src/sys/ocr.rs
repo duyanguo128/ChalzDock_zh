@@ -134,29 +134,30 @@ fn downscale_bgra_box_filter(
 
 fn format_ocr_engine_init_error(err_code: i32, available_lang_count: Option<u32>) -> String {
     if available_lang_count == Some(0) {
-        tr!("No Windows OCR language pack installed").to_string()
+        "No Windows OCR language pack installed".to_string()
     } else {
-        tr!("Windows OCR engine unavailable (0x{:08X})").replace("{:08X}", &format!("{:08X}", err_code as u32))
+        format!("Windows OCR engine unavailable (0x{:08X})", err_code as u32)
     }
 }
 
 /// Extracts recognized text offline from a top-down 32-bit BGRA buffer using Windows WinRT OCR.
 pub fn extract_text_from_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<String, String> {
     if width == 0 || height == 0 {
-        return Err(tr!("OCR image dimensions must be non-zero").to_string());
+        return Err("OCR image dimensions must be non-zero".to_string());
     }
     let pixel_count = u64::from(width) * u64::from(height);
     if pixel_count > MAX_OCR_PIXELS {
-        return Err(tr!("OCR image exceeds maximum supported pixel budget").to_string());
+        return Err("OCR image exceeds maximum supported pixel budget".to_string());
     }
     let expected_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| tr!("OCR image dimensions overflow buffer size").to_string())?;
+        .ok_or_else(|| "OCR image dimensions overflow buffer size".to_string())?;
     if bgra.len() != expected_len {
-        return Err(tr!("OCR BGRA buffer length mismatch: expected {expected_len}, got {}")
-            .replace("{expected_len}", &expected_len.to_string())
-            .replace("{}", &bgra.len().to_string()));
+        return Err(format!(
+            "OCR BGRA buffer length mismatch: expected {expected_len}, got {}",
+            bgra.len()
+        ));
     }
 
     let _apartment = WinRtApartmentGuard::enter_mta()?;

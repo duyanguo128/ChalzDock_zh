@@ -1,7 +1,10 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::ffi::OsString;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,8 +31,9 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::WinRT::{
-    RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
+    RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -171,7 +175,7 @@ impl QuickControlsController {
                 .ok()
                 .map(|_| send)
         });
-        if worker.as_ref().is_none_or(|send| send.send(()).is_err()) {
+        if !worker.as_ref().is_some_and(|send| send.send(()).is_ok()) {
             self.shared
                 .update_check_queued
                 .store(false, Ordering::Relaxed);
@@ -249,7 +253,7 @@ impl QuickControlsController {
             return true;
         }
         let mut state = self.snapshot();
-        state.status_note = Some(tr!("Quick Controls background worker is unavailable.").into());
+        state.status_note = Some("Quick Controls background worker is unavailable.".into());
         self.shared.publish(state);
         false
     }
@@ -258,7 +262,7 @@ impl QuickControlsController {
 type ControlResult<T = ()> = Result<T, String>;
 type PendingFallbackProfile = Option<(GUID, String, Vec<u8>)>;
 const WIFI_STILL_CONNECTING: &str = "Still connecting…";
-#[allow(dead_code)]
+
 struct WinRt;
 
 impl Drop for WinRt {
@@ -383,9 +387,9 @@ fn radios(deadline: Instant) -> windows::core::Result<Vec<Radio>> {
 
 fn toggle_radio(initialized: bool, kind: RadioKind) -> ControlResult {
     let (label, settings) = if kind == RadioKind::WiFi {
-        (tr!("Wi-Fi"), w!("ms-settings:network-wifi"))
+        ("Wi-Fi", w!("ms-settings:network-wifi"))
     } else {
-        (tr!("Bluetooth"), w!("ms-settings:bluetooth"))
+        ("Bluetooth", w!("ms-settings:bluetooth"))
     };
     let result = (|| -> windows::core::Result<bool> {
         if !initialized {
@@ -432,7 +436,7 @@ fn toggle_radio(initialized: bool, kind: RadioKind) -> ControlResult {
     } else {
         settings_fallback(
             settings,
-            &tr!("Windows could not change the {label} radio").replace("{label}", label),
+            &format!("Windows could not change the {label} radio"),
         )
     }
 }
@@ -478,7 +482,7 @@ fn read_snapshot(state: &mut QuickControlsSnapshot, winrt: bool) -> Option<Strin
             Ok(devices) => state.bt_devices.extend(devices),
             Err(error) if state.bt_available => {
                 note.get_or_insert_with(|| {
-                    tr!("Could not list paired Bluetooth LE devices ({error}).").replace("{error}", &error.to_string())
+                    format!("Could not list paired Bluetooth LE devices ({error}).")
                 });
             }
             Err(_) => {}
@@ -516,7 +520,7 @@ fn read_wifi_snapshot(state: &mut QuickControlsSnapshot) -> Option<String> {
     let wlan = Wlan::open().ok()?;
     let interfaces = match wlan.interfaces() {
         Ok(interfaces) => interfaces,
-        Err(code) => return Some(wifi_error(tr!("Read Wi-Fi adapters"), code)),
+        Err(code) => return Some(wifi_error("Read Wi-Fi adapters", code)),
     };
     state.wifi_available |= !interfaces.is_empty();
     let mut available = Vec::new();
@@ -531,7 +535,7 @@ fn read_wifi_snapshot(state: &mut QuickControlsSnapshot) -> Option<String> {
                 has_connection
             }
             Err(code) => {
-                note = Some(wifi_error(tr!("Read Wi-Fi networks"), code));
+                note = Some(wifi_error("Read Wi-Fi networks", code));
                 false
             }
         };
@@ -734,11 +738,9 @@ fn wlan_ok(code: u32) -> Result<(), u32> {
 
 fn wifi_error(action: &str, code: u32) -> String {
     if code == ERROR_ACCESS_DENIED.0 {
-        tr!("{action} was denied. Check Windows Location and Wi-Fi permissions.").replace("{action}", action)
+        format!("{action} was denied. Check Windows Location and Wi-Fi permissions.")
     } else {
-        tr!("{action} failed (Windows error {code}).")
-            .replace("{action}", action)
-            .replacen("{code}", &code.to_string(), 1)
+        format!("{action} failed (Windows error {code}).")
     }
 }
 
@@ -773,12 +775,12 @@ unsafe extern "system" fn scan_notification(data: *mut L2_NOTIFICATION_DATA, con
 fn scan_wifi() -> ControlResult {
     // The WLAN client closes before the callback sender is dropped.
     let (send, receive) = mpsc::channel::<ScanEvent>();
-    let wlan = Wlan::open().map_err(|code| wifi_error(tr!("Open Wi-Fi"), code))?;
+    let wlan = Wlan::open().map_err(|code| wifi_error("Open Wi-Fi", code))?;
     let interfaces = wlan
         .interfaces()
-        .map_err(|code| wifi_error(tr!("Read Wi-Fi adapters"), code))?;
+        .map_err(|code| wifi_error("Read Wi-Fi adapters", code))?;
     if interfaces.is_empty() {
-        return Err(tr!("No Wi-Fi adapter is available.").into());
+        return Err("No Wi-Fi adapter is available.".into());
     }
     wlan_ok(unsafe {
         WlanRegisterNotification(
@@ -791,7 +793,7 @@ fn scan_wifi() -> ControlResult {
             None,
         )
     })
-    .map_err(|code| wifi_error(tr!("Subscribe to Wi-Fi scans"), code))?;
+    .map_err(|code| wifi_error("Subscribe to Wi-Fi scans", code))?;
 
     let mut pending = Vec::new();
     let mut failure = None;
@@ -799,7 +801,7 @@ fn scan_wifi() -> ControlResult {
         let guid = adapter.InterfaceGuid;
         match wlan_ok(unsafe { WlanScan(wlan.0, &guid, None, None, None) }) {
             Ok(()) => pending.push(guid),
-            Err(code) => failure = Some(wifi_error(tr!("Scan Wi-Fi networks"), code)),
+            Err(code) => failure = Some(wifi_error("Scan Wi-Fi networks", code)),
         }
     }
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -808,14 +810,14 @@ fn scan_wifi() -> ControlResult {
             receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         else {
             failure
-                .get_or_insert_with(|| tr!("A Wi-Fi scan timed out. Showing available results.").into());
+                .get_or_insert_with(|| "A Wi-Fi scan timed out. Showing available results.".into());
             break;
         };
         if let Some(index) = pending.iter().position(|adapter| *adapter == guid) {
             pending.swap_remove(index);
             if !complete {
                 failure
-                    .get_or_insert_with(|| tr!("A Wi-Fi adapter could not complete its scan.").into());
+                    .get_or_insert_with(|| "A Wi-Fi adapter could not complete its scan.".into());
             }
         }
     }
@@ -829,26 +831,26 @@ fn connect_saved_wifi(
 ) -> ControlResult {
     let mut ssid = DOT11_SSID::default();
     if !visible_ssid(raw_ssid) || raw_ssid.len() > ssid.ucSSID.len() {
-        return Err(tr!("The selected Wi-Fi network has an invalid SSID.").into());
+        return Err("The selected Wi-Fi network has an invalid SSID.".into());
     }
     let Some(profile_name) = profile_name else {
         return settings_fallback(
             w!("ms-settings:network-wifi"),
-            tr!("This network has no saved Wi-Fi profile"),
+            "This network has no saved Wi-Fi profile",
         );
     };
 
     let guid = GUID::from_u128(u128::from_be_bytes(interface));
-    let wlan = Wlan::open().map_err(|code| wifi_error(tr!("Open Wi-Fi"), code))?;
+    let wlan = Wlan::open().map_err(|code| wifi_error("Open Wi-Fi", code))?;
     let entry = wlan
         .networks(&guid)
-        .map_err(|code| wifi_error(tr!("Find a saved Wi-Fi profile"), code))?
+        .map_err(|code| wifi_error("Find a saved Wi-Fi profile", code))?
         .into_iter()
         .find(|entry| {
             entry.network.raw_ssid == raw_ssid
                 && entry.network.profile_name.as_deref() == Some(profile_name)
         })
-        .ok_or(tr!("The selected Wi-Fi profile is no longer available on this adapter."))?;
+        .ok_or("The selected Wi-Fi profile is no longer available on this adapter.")?;
     if entry.network.connected {
         return Ok(());
     }
@@ -864,7 +866,7 @@ fn connect_saved_wifi(
         ..Default::default()
     };
     wlan_ok(unsafe { WlanConnect(wlan.0, &guid, &parameters, None) })
-        .map_err(|code| wifi_error(tr!("Connect to Wi-Fi"), code))?;
+        .map_err(|code| wifi_error("Connect to Wi-Fi", code))?;
     if wait_for(Duration::from_secs(10), || {
         wlan.connection(&guid).is_some_and(|connection| {
             connection_matches_ssid(&connection, raw_ssid)
@@ -873,7 +875,10 @@ fn connect_saved_wifi(
     }) {
         Ok(())
     } else {
-        Err(tr!("Windows has not confirmed a connection to {}.").replace("{}", &entry.network.ssid))
+        Err(format!(
+            "Windows has not confirmed a connection to {}.",
+            entry.network.ssid
+        ))
     }
 }
 
@@ -930,13 +935,13 @@ fn build_wifi_profile_xml(
     use std::fmt::Write as _;
 
     if raw_ssid.is_empty() || raw_ssid.len() > 32 {
-        return Err(tr!("The selected Wi-Fi network has an invalid SSID.").into());
+        return Err("The selected Wi-Fi network has an invalid SSID.".into());
     }
     let (auth, encryption) = match security {
         WifiSecurity::Open => ("open", "none"),
         WifiSecurity::Wpa2Psk => ("WPA2PSK", "AES"),
         WifiSecurity::Wpa3Sae => ("WPA3SAE", "AES"),
-        WifiSecurity::Enterprise => return Err(tr!("Enterprise Wi-Fi requires Windows Settings").into()),
+        WifiSecurity::Enterprise => return Err("Enterprise Wi-Fi requires Windows Settings".into()),
     };
     let key_type = if security == WifiSecurity::Open {
         None
@@ -950,7 +955,7 @@ fn build_wifi_profile_xml(
     {
         Some("networkKey")
     } else {
-        return Err(tr!("Password must be 8–63 characters").into());
+        return Err("Password must be 8–63 characters".into());
     };
 
     let mut hex = String::with_capacity(raw_ssid.len() * 2);
@@ -1000,13 +1005,13 @@ fn join_wifi(
     if security == WifiSecurity::Enterprise {
         drop(password);
         shell_open(w!("ms-settings:network-wifi"));
-        return Err(tr!("Enterprise Wi-Fi requires Windows Settings").into());
+        return Err("Enterprise Wi-Fi requires Windows Settings".into());
     }
 
     let (profile_name, xml) = build_wifi_profile_xml(raw_ssid, security, &password.0)?;
     drop(password);
     let guid = GUID::from_u128(u128::from_be_bytes(interface));
-    let wlan = Wlan::open().map_err(|code| wifi_error(tr!("Open Wi-Fi"), code))?;
+    let wlan = Wlan::open().map_err(|code| wifi_error("Open Wi-Fi", code))?;
     let mut wide_xml = Vec::with_capacity(xml.0.len() + 1);
     wide_xml.extend(xml.0.encode_utf16());
     wide_xml.push(0);
@@ -1034,7 +1039,7 @@ fn join_wifi_profile(
 ) -> ControlResult {
     let saved_profile_exists = wlan
         .networks(guid)
-        .map_err(|code| wifi_error(tr!("Find saved Wi-Fi profiles"), code))?
+        .map_err(|code| wifi_error("Find saved Wi-Fi profiles", code))?
         .iter()
         .any(|entry| entry.network.raw_ssid == raw_ssid && entry.network.has_profile);
     let mut parameters = WLAN_CONNECTION_PARAMETERS {
@@ -1050,7 +1055,7 @@ fn join_wifi_profile(
             })
         })
     };
-    let timeout = tr!("Windows has not confirmed the Wi-Fi connection. Check the password and signal.");
+    let timeout = "Windows has not confirmed the Wi-Fi connection. Check the password and signal.";
     let result = WIN32_ERROR(unsafe { WlanConnect(wlan.0, guid, &parameters, None) });
     match result {
         code if code.0 == 0 => {
@@ -1059,21 +1064,21 @@ fn join_wifi_profile(
             }
             if !saved_profile_exists {
                 create_wifi_profile(wlan, guid, xml)
-                    .map_err(|error| tr!("Wi-Fi authentication failed. {error}").replace("{error}", &error))?;
+                    .map_err(|error| format!("Connected to Wi-Fi. {error}"))?;
             }
             return Ok(());
         }
         ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER => {}
-        code => return Err(wifi_error(tr!("Connect to Wi-Fi"), code.0)),
+        code => return Err(wifi_error("Connect to Wi-Fi", code.0)),
     }
 
     // Some drivers reject temporary profiles. Only delete profiles created by this attempt.
     if pending_fallback_profile.is_some() {
-        return Err(tr!("Another Wi-Fi connection is still pending.").into());
+        return Err("Another Wi-Fi connection is still pending.".into());
     }
     if saved_profile_exists || !create_wifi_profile(wlan, guid, xml)? {
         return Err(
-            tr!("A saved Wi-Fi profile already exists. Use the saved connection or Windows Settings.")
+            "A saved Wi-Fi profile already exists. Use the saved connection or Windows Settings."
                 .into(),
         );
     }
@@ -1093,7 +1098,7 @@ fn join_wifi_profile(
     let error = if code == 0 {
         timeout.into()
     } else {
-        wifi_error(tr!("Connect to Wi-Fi"), code)
+        wifi_error("Connect to Wi-Fi", code)
     };
     if cleanup == FallbackWifiCleanup::Delete {
         if let Err(cleanup_error) = delete_fallback_profile(wlan, guid, profile) {
@@ -1125,7 +1130,7 @@ fn poll_fallback_profile(
     }
     let wlan = match Wlan::open() {
         Ok(wlan) => wlan,
-        Err(code) => return Some(Err(wifi_error(tr!("Check pending Wi-Fi connection"), code))),
+        Err(code) => return Some(Err(wifi_error("Check pending Wi-Fi connection", code))),
     };
     let profile = HSTRING::from(name.as_str());
     let state = wlan.query::<WLAN_INTERFACE_STATE>(guid, wlan_intf_opcode_interface_state);
@@ -1147,10 +1152,10 @@ fn poll_fallback_profile(
         return Some(Err(WIFI_STILL_CONNECTING.into()));
     }
     if let Err(error) = delete_fallback_profile(&wlan, guid, &profile) {
-        return Some(Err(tr!("Wi-Fi authentication failed. {error}").replace("{error}", &error)));
+        return Some(Err(format!("Wi-Fi authentication failed. {error}")));
     }
     *pending = None;
-    Some(Err(tr!("Wi-Fi authentication failed").into()))
+    Some(Err("Wi-Fi authentication failed".into()))
 }
 
 fn delete_fallback_profile(wlan: &Wlan, guid: &GUID, profile: &HSTRING) -> ControlResult {
@@ -1159,7 +1164,7 @@ fn delete_fallback_profile(wlan: &Wlan, guid: &GUID, profile: &HSTRING) -> Contr
     if code.0 == 0 || code == ERROR_NOT_FOUND {
         Ok(())
     } else {
-        Err(wifi_error(tr!("Remove failed Wi-Fi profile"), code.0))
+        Err(wifi_error("Remove failed Wi-Fi profile", code.0))
     }
 }
 
@@ -1210,7 +1215,7 @@ fn create_wifi_profile(wlan: &Wlan, guid: &GUID, xml: &[u16]) -> ControlResult<b
         code if code.0 == 0 => Ok(true),
         ERROR_ALREADY_EXISTS => Ok(false),
         code => {
-            let error = wifi_error(tr!("Save Wi-Fi profile"), code.0);
+            let error = wifi_error("Save Wi-Fi profile", code.0);
             Err(if reason == 0 {
                 error
             } else {
@@ -1222,7 +1227,7 @@ fn create_wifi_profile(wlan: &Wlan, guid: &GUID, xml: &[u16]) -> ControlResult<b
 
 fn disconnect_current_wifi(interface: [u8; 16], raw_ssid: &[u8]) -> ControlResult {
     let guid = GUID::from_u128(u128::from_be_bytes(interface));
-    let wlan = Wlan::open().map_err(|code| wifi_error(tr!("Open Wi-Fi"), code))?;
+    let wlan = Wlan::open().map_err(|code| wifi_error("Open Wi-Fi", code))?;
     if !wlan
         .connection(&guid)
         .is_some_and(|connection| connection_matches_ssid(&connection, raw_ssid))
@@ -1230,7 +1235,7 @@ fn disconnect_current_wifi(interface: [u8; 16], raw_ssid: &[u8]) -> ControlResul
         return Ok(());
     }
     wlan_ok(unsafe { WlanDisconnect(wlan.0, &guid, None) })
-        .map_err(|code| wifi_error(tr!("Disconnect Wi-Fi"), code))?;
+        .map_err(|code| wifi_error("Disconnect Wi-Fi", code))?;
     if wait_for(Duration::from_secs(2), || {
         wlan.interfaces().is_ok_and(|adapters| {
             adapters
@@ -1241,7 +1246,7 @@ fn disconnect_current_wifi(interface: [u8; 16], raw_ssid: &[u8]) -> ControlResul
     }) {
         Ok(())
     } else {
-        Err(tr!("Windows has not confirmed that the selected Wi-Fi adapter disconnected.").into())
+        Err("Windows has not confirmed that the selected Wi-Fi adapter disconnected.".into())
     }
 }
 
@@ -1280,7 +1285,7 @@ fn change_bluetooth_services(
     disconnect: bool,
     disabled_audio_services: &mut HashMap<u64, Vec<GUID>>,
 ) -> ControlResult {
-    let unavailable = tr!("Device requires Windows Bluetooth Settings");
+    let unavailable = "Device requires Windows Bluetooth Settings";
     let params = BLUETOOTH_FIND_RADIO_PARAMS {
         dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32,
     };
@@ -1378,7 +1383,7 @@ fn bluetooth_devices() -> ControlResult<Vec<BluetoothDevice>> {
     let search = match unsafe { BluetoothFindFirstDevice(&params, &mut info) } {
         Ok(handle) => BluetoothSearch(handle),
         Err(error) if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() => return Ok(devices),
-        Err(error) => return Err(tr!("Could not list Bluetooth devices ({error}).").replace("{error}", &error.to_string())),
+        Err(error) => return Err(format!("Could not list Bluetooth devices ({error}).")),
     };
     loop {
         let address = unsafe { info.Address.Anonymous.ullLong } & 0xFFFF_FFFF_FFFF;
@@ -1393,7 +1398,9 @@ fn bluetooth_devices() -> ControlResult<Vec<BluetoothDevice>> {
             Ok(()) => {}
             Err(error) if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() => break,
             Err(error) => {
-                return Err(tr!("Could not finish listing Bluetooth devices ({error}).").replace("{error}", &error.to_string()))
+                return Err(format!(
+                    "Could not finish listing Bluetooth devices ({error})."
+                ))
             }
         }
     }
@@ -1560,7 +1567,7 @@ fn change_night_light() -> ControlResult<bool> {
     let fallback = || {
         settings_fallback(
             w!("ms-settings:nightlight"),
-            tr!("Night light data is unavailable"),
+            "Night light data is unavailable",
         )
     };
     let (key, data) = match RegistryKey::night_light(KEY_QUERY_VALUE | KEY_SET_VALUE)
@@ -1573,24 +1580,27 @@ fn change_night_light() -> ControlResult<bool> {
             return fallback();
         }
         Err(code) => {
-            return Err(tr!("Could not read Night light data (Windows error {}).").replace("{}", &code.0.to_string()));
+            return Err(format!(
+                "Could not read Night light data (Windows error {}).",
+                code.0
+            ))
         }
     };
     let Some(state) = NightLightState::parse(&data) else {
         return fallback();
     };
     if !state.usable {
-        return Err(tr!("Night light is unavailable on this device.").into());
+        return Err("Night light is unavailable on this device.".into());
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| tr!("Could not read the clock for Night light."))?;
+        .map_err(|_| "Could not read the clock for Night light.")?;
     let Some((next, on)) = toggle_night_light_record(state, now) else {
         return fallback();
     };
     unsafe { RegSetValueExW(key.0, w!("Data"), 0, REG_BINARY, Some(&next)) }
         .ok()
-        .map_err(|error| tr!("Could not write Night light data ({error}).").replace("{error}", &error.to_string()))?;
+        .map_err(|error| format!("Could not write Night light data ({error})."))?;
     Ok(on)
 }
 
@@ -1774,13 +1784,15 @@ fn configured_overlay() -> ControlResult<GUID> {
 }
 
 fn read_overlay(get: Option<GetOverlay>) -> ControlResult<GUID> {
-    let get = get.ok_or(tr!("Windows Power Mode is unavailable."))?;
+    let get = get.ok_or("Windows Power Mode is unavailable.")?;
     let mut scheme = BALANCED_OVERLAY;
     let code = unsafe { get(&mut scheme) };
     if code == 0 {
         Ok(scheme)
     } else {
-        Err(tr!("Could not read Windows Power Mode (Windows error {code}).").replace("{code}", &code.to_string()))
+        Err(format!(
+            "Could not read Windows Power Mode (Windows error {code})."
+        ))
     }
 }
 
@@ -1794,12 +1806,12 @@ impl PowerOverlay {
         let current = configured_overlay()?;
         let set = overlay_api()
             .set
-            .ok_or(tr!("Windows Power Mode is unavailable."))?;
+            .ok_or("Windows Power Mode is unavailable.")?;
         self.apply(current, |scheme| unsafe { set(scheme) })
             .or_else(|code| {
                 settings_fallback(
                     w!("ms-settings:batterysaver"),
-                    &tr!("Could not change Windows Power Mode (Windows error {code})").replace("{code}", &code.to_string()),
+                    &format!("Could not change Windows Power Mode (Windows error {code})"),
                 )
             })
     }
@@ -1845,18 +1857,22 @@ fn shell_open(uri: PCWSTR) -> bool {
 
 fn settings_fallback<T>(uri: PCWSTR, reason: &str) -> ControlResult<T> {
     let note = if shell_open(uri) {
-        tr!("Opened Windows Settings.")
+        "Opened Windows Settings."
     } else {
-        tr!("Could not open Windows Settings.")
+        "Could not open Windows Settings."
     };
     Err(format!("{reason}. {note}"))
 }
 
 fn open_settings(uri: &'static str) {
-    // Hold the wide string locally for the call; a temporary HSTRING pointer
-    // on a detached thread can dangle before ShellExecuteW resolves the URI.
-    let wide: Vec<u16> = uri.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = shell_open(PCWSTR(wide.as_ptr()));
+    let _ = thread::Builder::new()
+        .name("quick-controls-settings".into())
+        .spawn(move || {
+            let _winrt = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }
+                .ok()
+                .map(|()| WinRt);
+            shell_open(PCWSTR(HSTRING::from(uri).as_ptr()));
+        });
 }
 
 pub fn open_accessibility_settings() {
@@ -1892,11 +1908,31 @@ pub fn open_bluetooth_settings() {
     open_settings("ms-settings:bluetooth");
 }
 
-/// 本机挂了远程/虚拟显示适配器，直改方向容易把画面切到竖屏或裁切。
-/// 这里只打开系统屏幕旋转设置，由 Windows 选择真实可用的显示器方向。
-pub fn rotate_screen(_clockwise: bool) -> Result<(), String> {
-    open_settings("ms-settings:screenrotation");
-    Ok(())
+pub fn trigger_live_captions() {
+    let _ = thread::Builder::new()
+        .name("quick-controls-captions".into())
+        .spawn(|| {
+            let _winrt = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }
+                .ok()
+                .map(|()| WinRt);
+            if let Some(executable) = live_captions_executable() {
+                let path = HSTRING::from(executable.as_os_str());
+                if shell_open(PCWSTR(path.as_ptr())) {
+                    return;
+                }
+            }
+            shell_open(w!("ms-settings:easeofaccess-closedcaptioning"));
+        });
+}
+
+fn live_captions_executable() -> Option<PathBuf> {
+    let mut directory = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+    if len == 0 || len >= directory.len() {
+        return None;
+    }
+    let executable = PathBuf::from(OsString::from_wide(&directory[..len])).join("LiveCaptions.exe");
+    executable.is_file().then_some(executable)
 }
 
 #[cfg(test)]

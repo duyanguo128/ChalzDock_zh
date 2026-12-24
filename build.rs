@@ -7,13 +7,6 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/chalzdock.ico");
     println!("cargo:rerun-if-changed=assets/chalzdock.rc");
     println!("cargo:rerun-if-changed=src/gfx/shaders/liquid_glass.hlsl");
-    println!("cargo:rerun-if-changed=.env.local");
-    println!("cargo:rerun-if-env-changed=ANTIGRAVITY_CLIENT_SECRET");
-
-    if let Some(secret) = load_build_env("ANTIGRAVITY_CLIENT_SECRET") {
-        println!("cargo:rustc-env=ANTIGRAVITY_CLIENT_SECRET={secret}");
-    }
-
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -101,31 +94,6 @@ fn find_sdk_tool(exe_name: &str) -> Option<PathBuf> {
         versions.sort();
         if let Some(latest) = versions.pop() {
             return Some(latest);
-        }
-    }
-    None
-}
-
-fn load_build_env(key: &str) -> Option<String> {
-    if let Ok(val) = env::var(key) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    let contents = std::fs::read_to_string(".env.local").ok()?;
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == key {
-                let val = v.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
         }
     }
     None

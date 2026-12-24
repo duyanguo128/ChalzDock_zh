@@ -3,19 +3,28 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
-use crate::shell::windows::DockAppItem;
+use crate::shell::windows::{
+    resolve_elevation_target, resolve_reveal_file_path, DockAppItem, ElevationTarget,
+};
+use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
-pub const APP_MENU_W: u32 = 252;
-pub const APP_MENU_H: u32 = 352;
+pub const APP_MENU_W: u32 = 268;
+pub const APP_MENU_H: u32 = 468;
 
-#[derive(Debug, Clone)]
+pub const START_PIN_LABEL: &str = "Pin to ChalzDock Start";
+pub const START_UNPIN_LABEL: &str = "Unpin from ChalzDock Start";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppMenuAction {
     FocusWindow(isize),
     LaunchNew(String),
+    RunAsAdmin(ElevationTarget),
+    OpenFileLocation(PathBuf),
+    ToggleStartPin(String),
     TogglePin(String),
     QuitApp(String),
     Dismiss,
@@ -24,6 +33,10 @@ pub enum AppMenuAction {
 #[derive(Clone, Copy)]
 enum RowIcon {
     Launch,
+    AdminShield,
+    FolderLocation,
+    StartPin,
+    StartUnpin,
     Pin,
     Unpin,
     Quit,
@@ -35,6 +48,9 @@ pub struct AppMenuPopupView {
     pub w: f32,
     pub h: f32,
     item: Option<DockAppItem>,
+    is_start_pinned: bool,
+    file_location: Option<PathBuf>,
+    elevation_target: Option<ElevationTarget>,
     icon_bmp: Option<ID2D1Bitmap1>,
     card_rect: D2D_RECT_F,
     mouse_pos: Option<(f32, f32)>,
@@ -65,6 +81,9 @@ impl AppMenuPopupView {
             w: APP_MENU_W as f32,
             h: APP_MENU_H as f32,
             item: None,
+            is_start_pinned: false,
+            file_location: None,
+            elevation_target: None,
             icon_bmp: None,
             card_rect: rect_f(0.0, 0.0, APP_MENU_W as f32, APP_MENU_H as f32),
             mouse_pos: None,
@@ -76,41 +95,45 @@ impl AppMenuPopupView {
         })
     }
 
-    pub fn open_for(&mut self, gfx: &GfxContext, item: DockAppItem) {
+    pub fn open_for(&mut self, gfx: &GfxContext, item: DockAppItem, is_start_pinned: bool) {
         self.icon_bmp = item.icon.as_ref().and_then(|raw| {
             gfx.load_bitmap_from_bgra(&self.surface.dc, raw.width, raw.height, &raw.bgra)
                 .ok()
         });
+        let file_location = resolve_reveal_file_path(&item);
+        let elevation_target = resolve_elevation_target(&item);
+        self.is_start_pinned = is_start_pinned;
+        self.file_location = file_location;
+        self.elevation_target = elevation_target;
         self.item = Some(item);
         self.mouse_pos = None;
         self.visible = true;
+    }
+
+    pub fn current_item(&self) -> Option<&DockAppItem> {
+        self.item.as_ref()
     }
 
     pub fn card_height(&self) -> f32 {
         let Some(item) = self.item.as_ref() else {
             return APP_MENU_H as f32;
         };
-        let win_count = item.window_titles.len().min(4);
-        let has_windows = win_count > 0;
-        let mut card_h = 38.0 + 10.0; // header + bottom padding
-        if has_windows {
-            card_h += win_count as f32 * 30.0 + 10.0;
-        }
-        card_h += 34.0; // Open / New Window
-        card_h += 34.0; // Pin / Unpin
-        if item.is_running {
-            card_h += 38.0; // hairline + Quit
-        }
-        card_h.min(APP_MENU_H as f32)
+        compute_app_menu_card_height(
+            item.window_titles.len(),
+            self.elevation_target.is_some(),
+            self.file_location.is_some(),
+            item.is_running,
+        )
     }
 
-    pub fn sync_surface_height(&mut self, dpi_scale: f32) -> f32 {
+    pub fn sync_surface_size(&mut self, scale: f32) -> (i32, i32) {
         let target_h = self.card_height();
         self.h = target_h;
-        let pw = (self.w * dpi_scale).round() as u32;
-        let ph = (target_h * dpi_scale).round() as u32;
-        let _ = self.surface.resize(pw, ph, dpi_scale);
-        target_h
+        let s = scale.max(0.5);
+        let pw = (self.w * s).floor().max(2.0) as u32;
+        let ph = (target_h * s).floor().max(2.0) as u32;
+        let _ = self.surface.resize(pw, ph, s);
+        (pw as i32, ph as i32)
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) {
@@ -250,7 +273,7 @@ impl AppMenuPopupView {
         }
 
         // Open / New Window
-        let launch_lbl = if item.is_running { tr!("New Window") } else { tr!("Open") };
+        let launch_lbl = if item.is_running { "New Window" } else { "Open" };
         self.draw_action_row(
             cfg,
             y,
@@ -261,11 +284,53 @@ impl AppMenuPopupView {
         );
         y += 34.0;
 
-        // Pin / Unpin
-        let (pin_lbl, pin_icon) = if item.is_pinned {
-            (tr!("Unpin from Dock"), RowIcon::Unpin)
+        // Run as Administrator (verified desktop executables & resolved shortcuts only)
+        if let Some(target) = self.elevation_target.clone() {
+            self.draw_action_row(
+                cfg,
+                y,
+                "Run as Administrator",
+                RowIcon::AdminShield,
+                false,
+                AppMenuAction::RunAsAdmin(target),
+            );
+            y += 34.0;
+        }
+
+        // Open File Location (non-UWP desktop apps with an on-disk path)
+        if let Some(path) = self.file_location.clone() {
+            self.draw_action_row(
+                cfg,
+                y,
+                "Open File Location",
+                RowIcon::FolderLocation,
+                false,
+                AppMenuAction::OpenFileLocation(path),
+            );
+            y += 34.0;
+        }
+
+        // Pin / Unpin from ChalzDock Start
+        let (start_lbl, start_icon) = if self.is_start_pinned {
+            (START_UNPIN_LABEL, RowIcon::StartUnpin)
         } else {
-            (tr!("Pin to Dock"), RowIcon::Pin)
+            (START_PIN_LABEL, RowIcon::StartPin)
+        };
+        self.draw_action_row(
+            cfg,
+            y,
+            start_lbl,
+            start_icon,
+            false,
+            AppMenuAction::ToggleStartPin(item.id.clone()),
+        );
+        y += 34.0;
+
+        // Pin / Unpin from Dock
+        let (pin_lbl, pin_icon) = if item.is_pinned {
+            ("Unpin from Dock", RowIcon::Unpin)
+        } else {
+            ("Pin to Dock", RowIcon::Pin)
         };
         self.draw_action_row(
             cfg,
@@ -290,7 +355,7 @@ impl AppMenuPopupView {
             self.draw_action_row(
                 cfg,
                 y + 5.0,
-                tr!("Quit"),
+                "Quit",
                 RowIcon::Quit,
                 true,
                 AppMenuAction::QuitApp(item.id),
@@ -372,6 +437,35 @@ impl AppMenuPopupView {
                 self.surface.draw_line(x + 8.4, y + 1.8, x + 12.2, y + 1.8, s, col);
                 self.surface.draw_line(x + 12.2, y + 1.8, x + 12.2, y + 5.6, s, col);
             }
+            RowIcon::AdminShield => {
+                // Crisp monochrome shield outline
+                let cx = x + 7.0;
+                self.surface.draw_line(cx, y + 1.5, x + 12.0, y + 3.4, s, col);
+                self.surface.draw_line(cx, y + 1.5, x + 2.0, y + 3.4, s, col);
+                self.surface.draw_line(x + 2.0, y + 3.4, x + 2.3, y + 8.0, s, col);
+                self.surface.draw_line(x + 12.0, y + 3.4, x + 11.7, y + 8.0, s, col);
+                self.surface.draw_line(x + 2.3, y + 8.0, cx, y + 12.6, s, col);
+                self.surface.draw_line(x + 11.7, y + 8.0, cx, y + 12.6, s, col);
+                self.surface.draw_line(cx, y + 4.4, cx, y + 9.4, s, col);
+                self.surface.draw_line(cx - 2.3, y + 6.9, cx + 2.3, y + 6.9, s, col);
+            }
+            RowIcon::FolderLocation => {
+                // Crisp minimal folder silhouette
+                self.surface.draw_line(x + 1.5, y + 3.0, x + 5.6, y + 3.0, s, col);
+                self.surface.draw_line(x + 5.6, y + 3.0, x + 7.0, y + 4.6, s, col);
+                self.surface.draw_line(x + 7.0, y + 4.6, x + 12.5, y + 4.6, s, col);
+                self.surface.draw_line(x + 12.5, y + 4.6, x + 12.5, y + 11.6, s, col);
+                self.surface.draw_line(x + 12.5, y + 11.6, x + 1.5, y + 11.6, s, col);
+                self.surface.draw_line(x + 1.5, y + 11.6, x + 1.5, y + 3.0, s, col);
+            }
+            RowIcon::StartPin => {
+                self.draw_start_grid_glyph(x, y, col);
+            }
+            RowIcon::StartUnpin => {
+                let soft = (col.0, col.1, col.2, col.3 * 0.65);
+                self.draw_start_grid_glyph(x, y, soft);
+                self.surface.draw_line(x + 1.6, y + 1.6, x + 12.4, y + 12.4, s + 0.1, col);
+            }
             RowIcon::Pin => {
                 self.draw_pin_glyph(x, y, s, col);
             }
@@ -406,6 +500,24 @@ impl AppMenuPopupView {
         }
     }
 
+    fn draw_start_grid_glyph(&self, x: f32, y: f32, col: (f32, f32, f32, f32)) {
+        // Minimal 2x2 Start grid inside 14x14 optical box
+        let cell = 4.4;
+        let gap = 1.6;
+        let ox = x + 1.8;
+        let oy = y + 1.8;
+        self.surface.fill_rounded_rect(rect_f(ox, oy, cell, cell), 1.0, col);
+        self.surface
+            .fill_rounded_rect(rect_f(ox + cell + gap, oy, cell, cell), 1.0, col);
+        self.surface
+            .fill_rounded_rect(rect_f(ox, oy + cell + gap, cell, cell), 1.0, col);
+        self.surface.fill_rounded_rect(
+            rect_f(ox + cell + gap, oy + cell + gap, cell, cell),
+            1.0,
+            col,
+        );
+    }
+
     fn draw_pin_glyph(&self, x: f32, y: f32, s: f32, col: (f32, f32, f32, f32)) {
         // Minimal upright thumbtack within 14x14 optical box
         self.surface.draw_line(x + 4.2, y + 2.0, x + 9.8, y + 2.0, s, col);
@@ -413,5 +525,63 @@ impl AppMenuPopupView {
         self.surface.draw_line(x + 8.8, y + 2.0, x + 9.6, y + 7.5, s, col);
         self.surface.draw_line(x + 3.0, y + 7.5, x + 11.0, y + 7.5, s, col);
         self.surface.draw_line(x + 7.0, y + 7.5, x + 7.0, y + 12.8, s, col);
+    }
+}
+
+pub(crate) fn compute_app_menu_card_height(
+    window_count: usize,
+    can_run_admin: bool,
+    has_file_location: bool,
+    is_running: bool,
+) -> f32 {
+    let win_count = window_count.min(4);
+    let has_windows = win_count > 0;
+    let mut card_h = 38.0 + 10.0; // header + bottom padding
+    if has_windows {
+        card_h += win_count as f32 * 30.0 + 10.0;
+    }
+    card_h += 34.0; // Open / New Window
+    if can_run_admin {
+        card_h += 34.0; // Run as Administrator
+    }
+    if has_file_location {
+        card_h += 34.0; // Open File Location
+    }
+    card_h += 34.0; // Pin / Unpin from ChalzDock Start
+    card_h += 34.0; // Pin / Unpin from Dock
+    if is_running {
+        card_h += 38.0; // hairline + Quit
+    }
+    card_h.min(APP_MENU_H as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_height_fits_max_windows_and_all_desktop_actions_without_clipping() {
+        let full = compute_app_menu_card_height(4, true, true, true);
+        // 48 + (4*30 + 10) + 5*34 + 38 = 48 + 130 + 170 + 38 = 386 <= 468
+        assert_eq!(full, 386.0);
+        assert!(full <= APP_MENU_H as f32);
+
+        let uwp_idle = compute_app_menu_card_height(0, false, false, false);
+        // 48 + 3*34 = 150
+        assert_eq!(uwp_idle, 150.0);
+    }
+
+    #[test]
+    fn start_pin_labels_name_chalzdock_start_and_fit_menu_width() {
+        assert_eq!(START_PIN_LABEL, "Pin to ChalzDock Start");
+        assert_eq!(START_UNPIN_LABEL, "Unpin from ChalzDock Start");
+        // Row inner rect is w - 16, text rect starts at +32 with 8px right pad (w - 56)
+        let text_w = APP_MENU_W as f32 - 56.0;
+        let longest_chars = START_UNPIN_LABEL.chars().count() as f32;
+        // 12pt SemiBold averages ~6.5-7.2 DIP/char -> 26 * 7.2 = 187.2 <= 212 DIP
+        assert!(
+            text_w >= longest_chars * 7.5,
+            "AppMenu text width ({text_w}) must comfortably fit '{START_UNPIN_LABEL}'"
+        );
     }
 }

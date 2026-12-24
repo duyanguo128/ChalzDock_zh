@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use crate::ai::store::AiAccountStore;
 use crate::ai::winhttp;
@@ -63,6 +65,19 @@ impl ChatConfig {
         !self.base_url.trim().is_empty()
             && !self.api_key.trim().is_empty()
             && !self.model.trim().is_empty()
+    }
+
+    /// 用已配置的 API Key 服务商直接生成对话配置（接口与模型内置），
+    /// 这样配置好 Key 后无需再单独填写对话配置。
+    pub fn from_api_provider(
+        prov: crate::ai::api_key::ApiProvider,
+        api_key: &str,
+    ) -> Self {
+        Self {
+            base_url: prov.chat_base_url().to_string(),
+            api_key: api_key.trim().to_string(),
+            model: prov.chat_model().to_string(),
+        }
     }
 }
 
@@ -143,6 +158,171 @@ pub fn send_chat(cfg: &ChatConfig, history: &[ChatMessage], prompt: &str) -> Res
         .and_then(|v| v.as_str())
         .ok_or_else(|| "未返回回复内容".to_string())?;
     Ok(content.to_string())
+}
+
+const MAX_HISTORY: usize = 40;
+
+fn history_path() -> PathBuf {
+    AiAccountStore::root_dir().join("chat_history.json")
+}
+
+fn load_history() -> Vec<ChatMessage> {
+    fs::read_to_string(history_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<ChatMessage>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .take(MAX_HISTORY)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+fn save_history(history: &[ChatMessage]) {
+    let tail = history.len().saturating_sub(MAX_HISTORY);
+    let Ok(json) = serde_json::to_vec_pretty(&history[tail..]) else {
+        return;
+    };
+    let path = history_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, json);
+}
+
+/// 聊天会话快照（供 UI 绘制）。
+#[derive(Debug, Clone)]
+pub struct ChatSession {
+    pub config: ChatConfig,
+    pub history: Vec<ChatMessage>,
+    pub pending: bool,
+    pub error: Option<String>,
+    pub version: u64,
+}
+
+impl Default for ChatSession {
+    fn default() -> Self {
+        Self {
+            config: ChatConfig::load(),
+            history: load_history(),
+            pending: false,
+            error: None,
+            version: 0,
+        }
+    }
+}
+
+enum ChatCmd {
+    Send(String),
+    Configure(ChatConfig),
+    Clear,
+}
+
+/// 后台聊天管理器：网络请求在独立线程执行，UI 只读写快照。
+pub struct ChatManager {
+    state: Arc<Mutex<ChatSession>>,
+    tx: Sender<ChatCmd>,
+}
+
+impl ChatManager {
+    pub fn start() -> Self {
+        let state = Arc::new(Mutex::new(ChatSession::default()));
+        let (tx, rx): (Sender<ChatCmd>, Receiver<ChatCmd>) = channel();
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let publish = |session: &ChatSession| {
+                if let Ok(mut guard) = shared.lock() {
+                    let next_version = guard.version.wrapping_add(1);
+                    *guard = session.clone();
+                    guard.version = next_version;
+                }
+            };
+            let mut session = ChatSession::default();
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    ChatCmd::Configure(cfg) => {
+                        cfg.save();
+                        session.config = cfg;
+                        session.error = None;
+                        publish(&session);
+                    }
+                    ChatCmd::Clear => {
+                        session.history.clear();
+                        session.error = None;
+                        save_history(&session.history);
+                        publish(&session);
+                    }
+                    ChatCmd::Send(prompt) => {
+                        let prompt = prompt.trim().to_string();
+                        if prompt.is_empty() || session.pending {
+                            continue;
+                        }
+                        let prior = session.history.clone();
+                        session.history.push(ChatMessage {
+                            role: "user".to_string(),
+                            content: prompt.clone(),
+                        });
+                        session.pending = true;
+                        session.error = None;
+                        publish(&session);
+
+                        match send_chat(&session.config, &prior, &prompt) {
+                            Ok(reply) => {
+                                session.history.push(ChatMessage {
+                                    role: "assistant".to_string(),
+                                    content: reply,
+                                });
+                            }
+                            Err(err) => {
+                                session.history.pop();
+                                session.error = Some(err);
+                            }
+                        }
+                        session.pending = false;
+                        save_history(&session.history);
+                        publish(&session);
+                    }
+                }
+            }
+        });
+        Self { state, tx }
+    }
+
+    pub fn snapshot(&self) -> ChatSession {
+        self.state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| ChatSession::default())
+    }
+
+    pub fn send(&self, prompt: String) {
+        let _ = self.tx.send(ChatCmd::Send(prompt));
+    }
+
+    pub fn configure(&self, cfg: ChatConfig) {
+        let _ = self.tx.send(ChatCmd::Configure(cfg));
+    }
+
+    /// 立即写入配置并同步更新快照（供打开对话弹窗前调用）。
+    pub fn configure_now(&self, cfg: ChatConfig) -> ChatSession {
+        cfg.save();
+        if let Ok(mut guard) = self.state.lock() {
+            guard.config = cfg;
+            guard.error = None;
+            guard.version = guard.version.wrapping_add(1);
+            let snap = guard.clone();
+            drop(guard);
+            let _ = self.tx.send(ChatCmd::Configure(snap.config.clone()));
+            return snap;
+        }
+        self.snapshot()
+    }
+
+    pub fn clear(&self) {
+        let _ = self.tx.send(ChatCmd::Clear);
+    }
 }
 
 #[cfg(test)]

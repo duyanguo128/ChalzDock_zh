@@ -485,9 +485,9 @@ impl AudioController {
                 };
                 let name = read_device_name(&dev).unwrap_or_else(|| {
                     if is_input {
-                        tr!("Microphone").to_string()
+                        "Microphone".to_string()
                     } else {
-                        tr!("Speakers").to_string()
+                        "Speakers".to_string()
                     }
                 });
                 let is_default = id.eq_ignore_ascii_case(&def_id);
@@ -583,7 +583,7 @@ unsafe fn collect_device_sessions(
         }
 
         let (id, name, exe_path) = if is_sys {
-            ("sys:sounds".to_string(), tr!("System Sounds").to_string(), String::new())
+            ("sys:sounds".to_string(), "System Sounds".to_string(), String::new())
         } else if pid > 0 {
             let exe = query_process_exe(pid).unwrap_or_default();
             let friendly = exe
@@ -592,7 +592,7 @@ unsafe fn collect_device_sessions(
                 .map(|s| s.strip_suffix(".exe").or_else(|| s.strip_suffix(".EXE")).unwrap_or(s))
                 .filter(|s| !s.is_empty())
                 .map(prettify_app_name)
-                .unwrap_or_else(|| tr!("App ({pid})").replace("{pid}", &pid.to_string()));
+                .unwrap_or_else(|| format!("App ({pid})"));
             (format!("app:{}", friendly.to_ascii_lowercase()), friendly, exe)
         } else {
             continue;

@@ -1090,9 +1090,9 @@ impl ScreenToolOverlay {
             let pill_rect = rect_f((self.state.view_w - pill_w) * 0.5, 22.0, pill_w, pill_h);
             self.draw_glass_card(pill_rect, 17.0, cfg, tokens);
             let hint = if is_ocr {
-                tr!("Drag over text to extract offline  ·  Esc to cancel")
+                "Drag over text to extract offline  ·  Esc to cancel"
             } else {
-                tr!("Drag to snip to Clipboard & Shelf  ·  Esc to cancel")
+                "Drag to snip to Clipboard & Shelf  ·  Esc to cancel"
             };
             self.surface.draw_text(
                 hint,

@@ -185,24 +185,12 @@ struct State {
 
 impl State {
     fn set_percent(&self, pct: u8) {
-        // 兼容 stable 工具链: 用 compare_exchange 循环替代 unstable 的 atomic try_update
-        let new = |previous: i32| -> i32 {
-            let revision = (previous & !(REVISION_STEP - 1)).wrapping_add(REVISION_STEP);
-            revision | (previous & SUPPORTED) | PENDING | i32::from(pct.min(100))
-        };
-        let mut previous = self.brightness.load(Ordering::Acquire);
-        loop {
-            let next = new(previous);
-            match self.brightness.compare_exchange(
-                previous,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(cur) => previous = cur,
-            }
-        }
+        let _ = self
+            .brightness
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+                let revision = (previous & !(REVISION_STEP - 1)).wrapping_add(REVISION_STEP);
+                Some(revision | (previous & SUPPORTED) | PENDING | i32::from(pct.min(100)))
+            });
     }
 
     fn percent(&self) -> Option<u8> {

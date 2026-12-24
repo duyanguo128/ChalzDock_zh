@@ -3,9 +3,11 @@ use crate::gfx::dcomp::{
     apply_dwm_acrylic, point_in_rect, rect_f, CompositionSurface, FontWeight, GfxContext,
     SurfaceRole, TextAlign, ThemeTokens,
 };
-use crate::overlays::catalog::{evaluate_math, AppCatalog};
-use crate::sys::everything;
-use std::collections::HashMap;
+use crate::overlays::catalog::{
+    evaluate_math, evaluate_unit_conversion, match_spotlight_commands, AppCatalog,
+    SpotlightCommandKind,
+};
+use std::collections::{HashMap, HashSet};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -18,10 +20,18 @@ use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 pub const SPOTLIGHT_W: u32 = 560;
 pub const SPOTLIGHT_H: u32 = 410;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotlightAction {
     Launch(String, String),
     CopyMath(String),
+    CopyConversion(String),
+    RunCommand(SpotlightCommandKind),
+    KillApp {
+        pid: u32,
+        creation_time: u64,
+        name: String,
+        exe_stem: String,
+    },
     WebSearch(String),
     OpenFile(String),
 }
@@ -48,6 +58,7 @@ pub struct SpotlightView {
     mouse_pos: Option<(f32, f32)>,
     rows: Vec<SpotRow>,
     row_rects: Vec<D2D_RECT_F>,
+    running_apps: Vec<(u32, u64, String, String)>,
     gpu_icons: HashMap<String, ID2D1Bitmap1>,
     fmt_input: IDWriteTextFormat,
     fmt_title: IDWriteTextFormat,
@@ -77,6 +88,7 @@ impl SpotlightView {
             mouse_pos: None,
             rows: Vec::new(),
             row_rects: Vec::new(),
+            running_apps: Vec::new(),
             gpu_icons: HashMap::new(),
             fmt_input: gfx.create_text_format(16.0, FontWeight::Normal, TextAlign::Left, false)?,
             fmt_title: gfx.create_text_format(13.0, FontWeight::SemiBold, TextAlign::Left, false)?,
@@ -102,6 +114,13 @@ impl SpotlightView {
         self.cached_entries_ver = u64::MAX;
     }
 
+    pub fn set_running_apps(&mut self, apps: Vec<(u32, u64, String, String)>) {
+        if self.running_apps != apps {
+            self.running_apps = apps;
+            self.cached_entries_ver = u64::MAX;
+        }
+    }
+
     fn hovered_index(&self) -> Option<usize> {
         let (mx, my) = self.hover_point()?;
         self.row_rects
@@ -114,15 +133,7 @@ impl SpotlightView {
     }
 
     fn inverse_open_point(&self, x: f32, y: f32) -> (f32, f32) {
-        if self.open_anim >= 0.999 {
-            return (x, y);
-        }
-        let t = self.open_anim.clamp(0.0, 1.0);
-        let scale = 0.96 + 0.04 * t;
-        let slide_y = (1.0 - t) * -10.0;
-        let cx = self.w * 0.5;
-        let cy = self.h * 0.35;
-        (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
+        inverse_spotlight_open_point(x, y, self.w, self.h, self.open_anim)
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) -> bool {
@@ -164,62 +175,20 @@ impl SpotlightView {
         None
     }
 
+    pub fn app_entry_at(&self, x: f32, y: f32) -> Option<(String, String)> {
+        spotlight_app_entry_at(
+            &self.rows,
+            &self.row_rects,
+            x,
+            y,
+            self.w,
+            self.h,
+            self.open_anim,
+        )
+    }
+
     fn rebuild_rows(&mut self, catalog: &AppCatalog) {
-        let mut rows = Vec::new();
-        let q = self.query.trim();
-
-        if let Some(ans) = evaluate_math(q) {
-            rows.push(SpotRow {
-                title: format!("= {}", ans),
-                subtitle: tr!("{}  •  Press Enter to copy result").replace("{}", q),
-                badge: tr!("CALC").to_string(),
-                icon_target: None,
-                action: SpotlightAction::CopyMath(ans),
-            });
-        }
-
-        let matches = catalog.search(q, 6);
-        for m in matches {
-            let badge = if m.is_pinned {
-                tr!("PINNED")
-            } else if m.is_system {
-                tr!("SYSTEM")
-            } else {
-                tr!("APP")
-            };
-            rows.push(SpotRow {
-                title: m.name.clone(),
-                subtitle: m.subtitle.clone(),
-                badge: badge.to_string(),
-                icon_target: Some(m.target.clone()),
-                action: SpotlightAction::Launch(m.target, m.name),
-            });
-        }
-
-        // Everything SDK full-disk file hits (degrades silently when unavailable).
-        if everything::available() {
-            for hit in everything::search(q, 5) {
-                rows.push(SpotRow {
-                    title: hit.name,
-                    subtitle: hit.full_path.clone(),
-                    badge: tr!("FILE").to_string(),
-                    icon_target: None,
-                    action: SpotlightAction::OpenFile(hit.full_path),
-                });
-            }
-        }
-
-        if !q.is_empty() && rows.len() < 7 {
-            rows.push(SpotRow {
-                title: tr!("Search Baidu for \"{}\"").replace("{}", q),
-                subtitle: tr!("Open web search in default browser").to_string(),
-                badge: tr!("WEB").to_string(),
-                icon_target: None,
-                action: SpotlightAction::WebSearch(q.to_string()),
-            });
-        }
-
-        rows.truncate(7);
+        let rows = build_spotlight_rows(&self.query, catalog, &self.running_apps, std::process::id());
         if self.selected >= rows.len() {
             self.selected = 0;
         }
@@ -310,7 +279,7 @@ impl SpotlightView {
 
         let placeholder = self.query.is_empty();
         let display_q = if placeholder {
-            tr!("Search apps, calculate (24*16), or browse...")
+            "Search apps, convert units, calculate, or commands..."
         } else {
             &self.query
         };
@@ -367,24 +336,49 @@ impl SpotlightView {
             } else {
                 self.surface
                     .fill_rounded_rect(icon_r, 8.0, (1.0, 1.0, 1.0, 0.10));
-                let glyph = if row.badge == "CALC" {
-                    "=".to_string()
-                } else if row.badge == "WEB" {
-                    "G".to_string()
-                } else {
-                    row.title
-                        .chars()
-                        .next()
-                        .map(|c| c.to_ascii_uppercase().to_string())
-                        .unwrap_or_else(|| "•".to_string())
-                };
-                self.surface.draw_text_themed(
-                    cfg,
-                    &glyph,
-                    &self.fmt_title,
-                    rect_f(icon_r.left + 9.0, icon_r.top, 20.0, 28.0),
-                    tokens.text_primary,
-                );
+                let cx = icon_r.left + 14.0;
+                let cy = icon_r.top + 14.0;
+                match row.badge.as_str() {
+                    "CONV" => {
+                        // Monochrome opposing arrows for offline unit conversion
+                        self.surface.draw_line(cx - 5.5, cy - 2.6, cx + 5.5, cy - 2.6, 1.35, tokens.text_primary);
+                        self.surface.draw_line(cx + 2.8, cy - 5.0, cx + 5.5, cy - 2.6, 1.35, tokens.text_primary);
+                        self.surface.draw_line(cx + 5.5, cy + 2.6, cx - 5.5, cy + 2.6, 1.35, tokens.text_primary);
+                        self.surface.draw_line(cx - 2.8, cy + 5.0, cx - 5.5, cy + 2.6, 1.35, tokens.text_primary);
+                    }
+                    "CMD" => {
+                        // Monochrome terminal prompt `>_`
+                        self.surface.draw_line(cx - 5.2, cy - 3.6, cx - 1.2, cy, 1.45, tokens.text_primary);
+                        self.surface.draw_line(cx - 5.2, cy + 3.6, cx - 1.2, cy, 1.45, tokens.text_primary);
+                        self.surface.draw_line(cx + 0.5, cy + 3.6, cx + 5.2, cy + 3.6, 1.45, tokens.text_primary);
+                    }
+                    "KILL" => {
+                        // Monochrome terminate cross inside ring
+                        self.surface.stroke_ellipse(cx, cy, 6.2, 6.2, 1.3, tokens.text_primary);
+                        self.surface.draw_line(cx - 2.8, cy - 2.8, cx + 2.8, cy + 2.8, 1.35, tokens.text_primary);
+                        self.surface.draw_line(cx + 2.8, cy - 2.8, cx - 2.8, cy + 2.8, 1.35, tokens.text_primary);
+                    }
+                    _ => {
+                        let glyph = if row.badge == "CALC" {
+                            "=".to_string()
+                        } else if row.badge == "WEB" {
+                            "G".to_string()
+                        } else {
+                            row.title
+                                .chars()
+                                .next()
+                                .map(|c| c.to_ascii_uppercase().to_string())
+                                .unwrap_or_else(|| "•".to_string())
+                        };
+                        self.surface.draw_text_themed(
+                            cfg,
+                            &glyph,
+                            &self.fmt_title,
+                            rect_f(icon_r.left + 9.0, icon_r.top, 20.0, 28.0),
+                            tokens.text_primary,
+                        );
+                    }
+                }
             }
 
             self.surface.draw_text_themed(
@@ -442,6 +436,196 @@ impl SpotlightView {
     }
 }
 
+fn build_spotlight_rows(
+    raw_query: &str,
+    catalog: &AppCatalog,
+    running_apps: &[(u32, u64, String, String)],
+    self_pid: u32,
+) -> Vec<SpotRow> {
+    const MAX_VISIBLE_ROWS: usize = 6;
+    let mut rows = Vec::new();
+    let q = raw_query.trim();
+
+    if let Some(conv) = evaluate_unit_conversion(q) {
+        rows.push(SpotRow {
+            title: conv.display,
+            subtitle: conv.subtitle,
+            badge: "CONV".to_string(),
+            icon_target: None,
+            action: SpotlightAction::CopyConversion(conv.copy_value),
+        });
+    }
+
+    if let Some(ans) = evaluate_math(q) {
+        rows.push(SpotRow {
+            title: format!("= {}", ans),
+            subtitle: format!("{}  •  Press Enter to copy result", q),
+            badge: "CALC".to_string(),
+            icon_target: None,
+            action: SpotlightAction::CopyMath(ans),
+        });
+    }
+
+    let q_lower = q.to_ascii_lowercase();
+    if let Some(filter_raw) = q_lower.strip_prefix("kill ") {
+        let filter = filter_raw.trim();
+        if !filter.is_empty() {
+            let mut seen_pids = HashSet::new();
+            for (pid, creation_time, name, exe_stem) in running_apps {
+                if *pid == 0
+                    || *pid == self_pid
+                    || *creation_time == 0
+                    || !seen_pids.insert(*pid)
+                {
+                    continue;
+                }
+                if name.to_ascii_lowercase().contains(filter)
+                    || exe_stem.to_ascii_lowercase().contains(filter)
+                {
+                    rows.push(SpotRow {
+                        title: format!("Quit {}", name),
+                        subtitle: format!("End process · PID {}", pid),
+                        badge: "KILL".to_string(),
+                        icon_target: None,
+                        action: SpotlightAction::KillApp {
+                            pid: *pid,
+                            creation_time: *creation_time,
+                            name: name.clone(),
+                            exe_stem: exe_stem.clone(),
+                        },
+                    });
+                    if seen_pids.len() >= 4 || rows.len() >= MAX_VISIBLE_ROWS {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let cmd_cap = MAX_VISIBLE_ROWS.saturating_sub(rows.len()).min(4);
+    for cmd in match_spotlight_commands(q).into_iter().take(cmd_cap) {
+        rows.push(SpotRow {
+            title: cmd.title,
+            subtitle: cmd.subtitle,
+            badge: "CMD".to_string(),
+            icon_target: None,
+            action: SpotlightAction::RunCommand(cmd.kind),
+        });
+    }
+
+    let app_cap = MAX_VISIBLE_ROWS.saturating_sub(rows.len()).min(6);
+    if app_cap > 0 {
+        for m in catalog.search(q, app_cap + 3) {
+            // Destructive power commands must only match via exact aliases in match_spotlight_commands.
+            if matches!(
+                m.target.as_str(),
+                "action:lock" | "action:restart" | "action:shutdown"
+            ) {
+                continue;
+            }
+            let badge = if m.is_pinned {
+                "PINNED"
+            } else if m.is_system {
+                "SYSTEM"
+            } else {
+                "APP"
+            };
+            rows.push(SpotRow {
+                title: m.name.clone(),
+                subtitle: m.subtitle.clone(),
+                badge: badge.to_string(),
+                icon_target: Some(m.target.clone()),
+                action: SpotlightAction::Launch(m.target, m.name),
+            });
+            if rows.len() >= MAX_VISIBLE_ROWS {
+                break;
+            }
+        }
+    }
+
+    // Everything SDK full-disk file hits (degrades silently when unavailable).
+    if crate::sys::everything::available() {
+        let file_cap = MAX_VISIBLE_ROWS.saturating_sub(rows.len()).min(5) as u32;
+        for hit in crate::sys::everything::search(q, file_cap) {
+            if rows.len() >= MAX_VISIBLE_ROWS {
+                break;
+            }
+            rows.push(SpotRow {
+                title: hit.name,
+                subtitle: hit.full_path.clone(),
+                badge: "FILE".to_string(),
+                icon_target: None,
+                action: SpotlightAction::OpenFile(hit.full_path),
+            });
+        }
+    }
+
+    if !q.is_empty() && rows.len() < MAX_VISIBLE_ROWS {
+        rows.push(SpotRow {
+            title: format!("Search Baidu for \"{}\"", q),
+            subtitle: "Open web search in default browser".to_string(),
+            badge: "WEB".to_string(),
+            icon_target: None,
+            action: SpotlightAction::WebSearch(q.to_string()),
+        });
+    }
+
+    rows.truncate(MAX_VISIBLE_ROWS);
+    rows
+}
+
+fn inverse_spotlight_open_point(x: f32, y: f32, w: f32, h: f32, open_anim: f32) -> (f32, f32) {
+    if open_anim >= 0.999 {
+        return (x, y);
+    }
+    let t = open_anim.clamp(0.0, 1.0);
+    let scale = 0.96 + 0.04 * t;
+    let slide_y = (1.0 - t) * -10.0;
+    let cx = w * 0.5;
+    let cy = h * 0.35;
+    (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
+}
+
+#[cfg(test)]
+fn compute_spotlight_row_rects(row_count: usize, w: f32) -> Vec<D2D_RECT_F> {
+    let mut rects = Vec::with_capacity(row_count);
+    let mut y = 66.0;
+    let row_h = 46.0;
+    for _ in 0..row_count {
+        rects.push(rect_f(12.0, y, w - 24.0, row_h - 4.0));
+        y += row_h;
+    }
+    rects
+}
+
+fn spotlight_app_entry_at(
+    rows: &[SpotRow],
+    row_rects: &[D2D_RECT_F],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    open_anim: f32,
+) -> Option<(String, String)> {
+    let (x, y) = inverse_spotlight_open_point(x, y, w, h, open_anim);
+    for (i, r) in row_rects.iter().enumerate() {
+        if point_in_rect(x, y, *r) {
+            if let Some(SpotRow {
+                action: SpotlightAction::Launch(target, name),
+                ..
+            }) = rows.get(i)
+            {
+                let trimmed = target.trim();
+                if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("action:") {
+                    return Some((target.clone(), name.clone()));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
     if *open_anim >= 1.0 {
         return false;
@@ -456,7 +640,11 @@ fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::step_open_anim;
+    use super::{
+        build_spotlight_rows, compute_spotlight_row_rects, spotlight_app_entry_at, step_open_anim,
+        SpotRow, SpotlightAction, SPOTLIGHT_H, SPOTLIGHT_W,
+    };
+    use crate::overlays::catalog::{AppCatalog, SpotlightCommandKind};
 
     #[test]
     fn spotlight_open_anim_settles_to_idle() {
@@ -467,7 +655,174 @@ mod tests {
             assert!(frames < 60, "open_anim should settle well under 1s");
         }
         assert_eq!(anim, 1.0);
-        assert!(frames >= 9 && frames <= 18, "expected ~170ms (9-18 frames at 60fps), got {frames}");
+        assert!(
+            (9..=18).contains(&frames),
+            "expected ~170ms (9-18 frames at 60fps), got {frames}"
+        );
         assert!(!step_open_anim(&mut anim, 1.0 / 60.0, 26.0));
+    }
+
+    #[test]
+    fn spotlight_rows_include_conv_cmd_and_safe_kill() {
+        let catalog = AppCatalog::start(&[]);
+        let running = vec![
+            (0, 100, "System Idle".to_string(), "idle".to_string()),
+            (4242, 200, "ChalzDock".to_string(), "chalzdock".to_string()),
+            (1001, 300, "Notepad".to_string(), "notepad".to_string()),
+            (1001, 300, "Notepad Duplicate".to_string(), "notepad".to_string()),
+            (1002, 400, "Notepad++".to_string(), "notepad++".to_string()),
+            (1003, 0, "Unknown Time App".to_string(), "notepad".to_string()),
+        ];
+
+        // CONV row appears at top
+        let conv_rows = build_spotlight_rows("10 km to mi", &catalog, &running, 4242);
+        assert_eq!(conv_rows[0].badge, "CONV");
+        assert!(matches!(conv_rows[0].action, SpotlightAction::CopyConversion(ref v) if v == "6.2137"));
+
+        // Destructive power commands MUST NOT leak from fuzzy catalog matches (e.g. "resta" / "shut")
+        let partial_restart = build_spotlight_rows("resta", &catalog, &running, 4242);
+        assert!(
+            !partial_restart
+                .iter()
+                .any(|r| matches!(r.action, SpotlightAction::RunCommand(SpotlightCommandKind::Restart))
+                    || matches!(&r.action, SpotlightAction::Launch(t, _) if t == "action:restart")),
+            "partial query 'resta' must never surface Restart"
+        );
+        let partial_shutdown = build_spotlight_rows("shut", &catalog, &running, 4242);
+        assert!(
+            !partial_shutdown
+                .iter()
+                .any(|r| matches!(r.action, SpotlightAction::RunCommand(SpotlightCommandKind::Shutdown))
+                    || matches!(&r.action, SpotlightAction::Launch(t, _) if t == "action:shutdown")),
+            "partial query 'shut' must never surface Shutdown"
+        );
+
+        // CMD row appears for exact system commands
+        let cmd_rows = build_spotlight_rows("empty bin", &catalog, &running, 4242);
+        assert_eq!(cmd_rows[0].badge, "CMD");
+        assert_eq!(
+            cmd_rows[0].action,
+            SpotlightAction::RunCommand(SpotlightCommandKind::EmptyRecycleBin)
+        );
+
+        // KILL row requires explicit "kill " prefix
+        let no_kill = build_spotlight_rows("notepad", &catalog, &running, 4242);
+        assert!(!no_kill.iter().any(|r| r.badge == "KILL"));
+
+        // KILL row skips pid 0, self_pid, and zero creation_time; deduplicates by pid
+        let kill_self = build_spotlight_rows("kill chalz", &catalog, &running, 4242);
+        assert!(!kill_self.iter().any(|r| r.badge == "KILL"));
+
+        let kill_notes = build_spotlight_rows("kill note", &catalog, &running, 4242);
+        let kills: Vec<_> = kill_notes.iter().filter(|r| r.badge == "KILL").collect();
+        assert_eq!(kills.len(), 2);
+        assert_eq!(kills[0].title, "Quit Notepad");
+        assert_eq!(
+            kills[0].action,
+            SpotlightAction::KillApp {
+                pid: 1001,
+                creation_time: 300,
+                name: "Notepad".to_string(),
+                exe_stem: "notepad".to_string(),
+            }
+        );
+        assert_eq!(kills[1].title, "Quit Notepad++");
+    }
+
+    #[test]
+    fn spotlight_rows_never_exceed_six_when_all_categories_match() {
+        let catalog = AppCatalog::start(&[]);
+        let running = vec![
+            (101, 500, "Settings Helper".to_string(), "settings".to_string()),
+            (102, 600, "Settings Sync".to_string(), "sync".to_string()),
+        ];
+        // Matches multiple built-in apps + commands + web fallback
+        let rows = build_spotlight_rows("se", &catalog, &running, 4242);
+        assert!(rows.len() <= 6, "expected at most 6 rows, got {}", rows.len());
+        let empty_rows = build_spotlight_rows("", &catalog, &running, 4242);
+        assert!(
+            empty_rows.len() <= 6,
+            "expected at most 6 rows on empty query, got {}",
+            empty_rows.len()
+        );
+    }
+
+    #[test]
+    fn spotlight_right_click_hits_only_real_launch_app_rows() {
+        let rows = vec![
+            SpotRow {
+                title: "= 4".into(),
+                subtitle: "2+2".into(),
+                badge: "CALC".into(),
+                icon_target: None,
+                action: SpotlightAction::CopyMath("4".into()),
+            },
+            SpotRow {
+                title: "Empty Recycle Bin".into(),
+                subtitle: "Command".into(),
+                badge: "CMD".into(),
+                icon_target: None,
+                action: SpotlightAction::RunCommand(SpotlightCommandKind::EmptyRecycleBin),
+            },
+            SpotRow {
+                title: "Notepad".into(),
+                subtitle: "App".into(),
+                badge: "APP".into(),
+                icon_target: Some(r"C:\Windows\notepad.exe".into()),
+                action: SpotlightAction::Launch(r"C:\Windows\notepad.exe".into(), "Notepad".into()),
+            },
+            SpotRow {
+                title: "Color Picker".into(),
+                subtitle: "Quick Tool".into(),
+                badge: "SYSTEM".into(),
+                icon_target: Some("action:color_picker".into()),
+                action: SpotlightAction::Launch("action:color_picker".into(), "Color Picker".into()),
+            },
+            SpotRow {
+                title: "Search Baidu".into(),
+                subtitle: "Web".into(),
+                badge: "WEB".into(),
+                icon_target: None,
+                action: SpotlightAction::WebSearch("notepad".into()),
+            },
+        ];
+        let w = SPOTLIGHT_W as f32;
+        let h = SPOTLIGHT_H as f32;
+        let rects = compute_spotlight_row_rects(rows.len(), w);
+
+        let center_of = |i: usize| {
+            (
+                (rects[i].left + rects[i].right) * 0.5,
+                (rects[i].top + rects[i].bottom) * 0.5,
+            )
+        };
+
+        // Math, Command, internal action:*, and Web rows return None
+        let (mx, my) = center_of(0);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, mx, my, w, h, 1.0), None);
+        let (cx, cy) = center_of(1);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, cx, cy, w, h, 1.0), None);
+        let (tx, ty) = center_of(3);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, tx, ty, w, h, 1.0), None);
+        let (wx, wy) = center_of(4);
+        assert_eq!(spotlight_app_entry_at(&rows, &rects, wx, wy, w, h, 1.0), None);
+
+        // Real Launch app row returns Some((target, name))
+        let (ax, ay) = center_of(2);
+        assert_eq!(
+            spotlight_app_entry_at(&rows, &rects, ax, ay, w, h, 1.0),
+            Some((r"C:\Windows\notepad.exe".into(), "Notepad".into()))
+        );
+
+        // Respects inverse_open_point mid-animation
+        let t = 0.5f32;
+        let scale = 0.96 + 0.04 * t;
+        let slide_y = (1.0 - t) * -10.0;
+        let screen_x = w * 0.5 + (ax - w * 0.5) * scale;
+        let screen_y = h * 0.35 + (ay - h * 0.35) * scale + slide_y;
+        assert_eq!(
+            spotlight_app_entry_at(&rows, &rects, screen_x, screen_y, w, h, t),
+            Some((r"C:\Windows\notepad.exe".into(), "Notepad".into()))
+        );
     }
 }

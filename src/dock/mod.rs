@@ -8,17 +8,16 @@ use crate::gfx::dcomp::{
 };
 use crate::gfx::spring::{fisheye_scale, Spring};
 use crate::shell::icons::{extract_icon, RawIcon, RECYCLE_BIN_SHELL};
-use crate::shell::taskbar::any_maximized_app_on_primary;
 use crate::shell::windows::DockAppItem;
 use crate::sys::audio::AudioState;
 use crate::sys::media::MediaSnapshot;
 use crate::sys::stats::SystemSnapshot;
-use crate::sys::weather::{WeatherKind, WeatherSnapshot};
+use crate::sys::weather::{format_temp, WeatherKind, WeatherSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F,
 };
@@ -28,6 +27,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -36,6 +39,9 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed,
 };
 
 const DEFAULT_PLATINUM_ACCENT: (f32, f32, f32) = (0.86, 0.91, 1.0);
@@ -57,12 +63,12 @@ pub enum DockAction {
     MediaTogglePlayPause,
     MediaNext,
     OpenWeatherWidget,
+    OpenStockWidget,
     OpenMediaWidget,
     OpenAiWidget,
     OpenTimerWidget,
     ToggleTimerWidget,
     OpenShelfWidget,
-    OpenStockWidget,
     CycleAwakeWidget,
     ToggleDndWidget,
     StartColorPicker,
@@ -73,6 +79,11 @@ pub enum DockAction {
 pub struct DockWidgetsData<'a> {
     pub media: &'a MediaSnapshot,
     pub weather: &'a WeatherSnapshot,
+    pub stock_name: &'a str,
+    pub stock_price: &'a str,
+    pub stock_pct: &'a str,
+    pub stock_up: bool,
+    pub stock_tooltip: &'a str,
     pub ai_provider: Option<AiProvider>,
     pub ai_label: &'a str,            // e.g. "CLD" / "CDX" / "AGY" / "AI"
     pub ai_pct: Option<u8>,           // 0..=100 remaining quota
@@ -83,11 +94,6 @@ pub struct DockWidgetsData<'a> {
     pub shelf_count: usize,
     pub shelf_preview: &'a str,       // short top clip/file preview
     pub awake_badge: Option<&'a str>, // e.g. Some("30m"), Some("1h"), Some("∞"), or None
-    pub stock_name: &'a str,
-    pub stock_price: &'a str,
-    pub stock_pct: &'a str,
-    pub stock_up: bool,
-    pub stock_tooltip: &'a str,
     pub battery_has_battery: bool,
     pub battery_pct: u8,
     pub battery_charging: bool,
@@ -232,13 +238,204 @@ fn step_launch_anims(
     !anims.is_empty()
 }
 
+fn effective_rest_slot(slot: f32) -> f32 {
+    if slot.is_finite() && slot > 0.0 {
+        slot
+    } else {
+        40.0
+    }
+}
+
+fn compute_fisheye_sigma(base_slot: f32) -> f32 {
+    let slot = effective_rest_slot(base_slot);
+    (86.0 * (slot / 40.0).min(1.0)).max(slot * 1.6).max(12.0)
+}
+
+fn compute_app_strip_leading_offset(
+    vertical: bool,
+    core: DockCoreElements,
+    dividers: DockDividerLayout,
+) -> f32 {
+    if vertical {
+        10.0
+            + (if core.show_start { 34.0 } else { 0.0 })
+            + (if core.show_search { 34.0 } else { 0.0 })
+            + (if dividers.show_left_divider { 10.0 } else { 0.0 })
+    } else {
+        12.0
+            + (if core.show_start { 38.0 } else { 0.0 })
+            + (if core.show_search { 38.0 } else { 0.0 })
+            + (if dividers.show_left_divider { 12.0 } else { 0.0 })
+    }
+}
+
+fn compute_active_app_slots(
+    item_count: usize,
+    base_slot: f32,
+    mag_gain: f32,
+    avail_apps_len: f32,
+    icon_springs: &[Spring],
+) -> (Vec<f32>, f32) {
+    let slot = effective_rest_slot(base_slot);
+    let mut slot_sizes: Vec<f32> = Vec::with_capacity(item_count);
+    let mut apps_total_len = 0.0f32;
+    let mut extra_len = 0.0f32;
+    for i in 0..item_count {
+        let sc = icon_springs.get(i).map(|s| s.value).unwrap_or(1.0);
+        let grow = ((sc - 1.0) * mag_gain).max(0.0);
+        extra_len += grow;
+        slot_sizes.push(slot + grow);
+        apps_total_len += slot + grow;
+    }
+    if apps_total_len > avail_apps_len && extra_len > 0.0 {
+        let rest_len = item_count as f32 * slot;
+        let allowed_extra = (avail_apps_len - rest_len).max(0.0);
+        let scale = (allowed_extra / extra_len).clamp(0.0, 1.0);
+        apps_total_len = 0.0;
+        for s in &mut slot_sizes {
+            *s = slot + (*s - slot) * scale;
+            apps_total_len += *s;
+        }
+    }
+    (slot_sizes, apps_total_len)
+}
+
+fn app_visual_slot_extent(slot_len: f32, icon_base: f32) -> f32 {
+    let max_fit = (slot_len - 2.0).max(slot_len * 0.85).max(1.0);
+    let desired = (icon_base + 8.0).max(26.0);
+    desired.min(max_fit)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AppIconGeometry {
+    slot_cx: f32,
+    slot_cy: f32,
+    bitmap_rect: D2D_RECT_F,
+    fallback_rect: D2D_RECT_F,
+    tooltip_protrusion: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_app_icon_geometry(
+    pos: DockPosition,
+    dock_rect: D2D_RECT_F,
+    slot_start: f32,
+    active_slot_len: f32,
+    cross_mid: f32,
+    icon_base: f32,
+    spring_scale: f32,
+    launch_scale: f32,
+    launch_lift: f32,
+) -> AppIconGeometry {
+    let vertical = pos.is_vertical();
+    let max_slot = if active_slot_len.is_finite() && active_slot_len > 0.0 {
+        active_slot_len
+    } else {
+        0.0
+    };
+    let requested = (icon_base * spring_scale * launch_scale).max(0.0);
+    let draw_size = if requested.is_finite() {
+        requested.min(max_slot)
+    } else {
+        0.0
+    };
+    let lift_gain = if vertical { 18.0 } else { 20.0 };
+    let lift = (spring_scale - 1.0) * lift_gain + launch_lift;
+    let (lift_dx, lift_dy) = inward_lift_offset(pos, lift);
+
+    let (slot_cx, slot_cy, ix, iy) = if vertical {
+        let base_bias_x = if matches!(pos, DockPosition::Left) { 1.0 } else { -1.0 };
+        let cx = cross_mid + base_bias_x;
+        let cy = slot_start + max_slot * 0.5;
+        let ix = cx - draw_size * 0.5 + lift_dx;
+        let iy = slot_start + (max_slot - draw_size) * 0.5 + lift_dy;
+        (cx, cy, ix, iy)
+    } else {
+        let base_bias_y = if pos.is_top() { 1.0 } else { -1.0 };
+        let cx = slot_start + max_slot * 0.5;
+        let cy = cross_mid + base_bias_y;
+        let ix = slot_start + (max_slot - draw_size) * 0.5 + lift_dx;
+        let iy = cy - draw_size * 0.5 + lift_dy;
+        (cx, cy, ix, iy)
+    };
+    let bitmap_rect = rect_f(ix, iy, draw_size, draw_size);
+
+    let fb = (draw_size - 4.0).max(1.0).min(draw_size);
+    let fallback_rect = rect_f(
+        ix + (draw_size - fb) * 0.5,
+        iy + (draw_size - fb) * 0.5,
+        fb,
+        fb,
+    );
+
+    let tooltip_protrusion = match pos {
+        DockPosition::Bottom => (dock_rect.top - bitmap_rect.top).max(0.0),
+        DockPosition::Top => (bitmap_rect.bottom - dock_rect.bottom).max(0.0),
+        DockPosition::Left => (bitmap_rect.right - dock_rect.right).max(0.0),
+        DockPosition::Right => (dock_rect.left - bitmap_rect.left).max(0.0),
+    };
+
+    AppIconGeometry {
+        slot_cx,
+        slot_cy,
+        bitmap_rect,
+        fallback_rect,
+        tooltip_protrusion,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_dock_fisheye_params(
+    pos: DockPosition,
+    dock_rect: D2D_RECT_F,
+    rest_apps_start_axis: Option<f32>,
+    apps_start_axis: Option<f32>,
+    apps_end_axis: Option<f32>,
+    current_base_slot: f32,
+    item_count: usize,
+    stack_count: usize,
+    has_update: bool,
+    cfg: &AppConfig,
+) -> (f32, f32, f32, f32, f32) {
+    let vertical = pos.is_vertical();
+    let base_slot = effective_rest_slot(current_base_slot);
+    let core = DockCoreElements::from_cfg(cfg);
+    let has_middle = core.show_audio
+        || cfg.dock_stats_enabled
+        || DockWidgetFlags::from_cfg(cfg, has_update).any_inline_widget()
+        || core.show_clock;
+    let dividers = core.divider_layout(item_count > 0, has_middle, has_update, stack_count);
+    let fallback_origin = (if vertical {
+        dock_rect.top
+    } else {
+        dock_rect.left
+    }) + compute_app_strip_leading_offset(vertical, core, dividers);
+    let rest_start = rest_apps_start_axis
+        .filter(|v| v.is_finite())
+        .or_else(|| apps_start_axis.filter(|v| v.is_finite()))
+        .unwrap_or(fallback_origin);
+    let actual_start = apps_start_axis
+        .filter(|v| v.is_finite())
+        .unwrap_or(rest_start);
+    let rest_end = rest_start + item_count as f32 * base_slot;
+    let actual_end = apps_end_axis
+        .filter(|v| v.is_finite())
+        .unwrap_or(rest_end);
+    let band_start = actual_start.min(rest_start);
+    let band_end = actual_end.max(rest_end);
+    let sigma = compute_fisheye_sigma(base_slot);
+    (rest_start, band_start, band_end, base_slot, sigma)
+}
+
 /// Applies smooth cosine fisheye magnification exclusively across the pinned/open app band
 /// along all 4 dock edges; utility icons (Folder Stacks, Recycle Bin, etc.) remain stationary.
 #[allow(clippy::too_many_arguments)]
-fn update_app_fisheye_springs(
+fn update_app_fisheye_springs_with_band(
     pos: DockPosition,
     dock_rect: D2D_RECT_F,
-    apps_start: f32,
+    rest_apps_start: f32,
+    band_start: f32,
+    band_end: f32,
     base_slot: f32,
     fisheye_sigma: f32,
     mouse_pos: Option<(f32, f32)>,
@@ -249,12 +446,13 @@ fn update_app_fisheye_springs(
     icon_springs: &mut [Spring],
 ) -> bool {
     let vertical = pos.is_vertical();
+    let slot = effective_rest_slot(base_slot);
     let max_scale = if cfg.magnification_enabled && !dragging {
         cfg.magnification_max_scale
     } else {
         1.0
     };
-    let apps_end = apps_start + icon_springs.len() as f32 * base_slot;
+    let margin = (slot * 0.3).clamp(2.0, 12.0);
     let mut animating = false;
 
     for (i, sp) in icon_springs.iter_mut().enumerate() {
@@ -267,29 +465,29 @@ fn update_app_fisheye_springs(
                 match pos {
                     DockPosition::Bottom => {
                         my >= dock_rect.top - 16.0
-                            && mx >= apps_start - 12.0
-                            && mx <= apps_end + 12.0
+                            && mx >= band_start - margin
+                            && mx <= band_end + margin
                     }
                     DockPosition::Top => {
                         my <= dock_rect.bottom + 16.0
-                            && mx >= apps_start - 12.0
-                            && mx <= apps_end + 12.0
+                            && mx >= band_start - margin
+                            && mx <= band_end + margin
                     }
                     DockPosition::Left => {
                         mx <= dock_rect.right + 16.0
-                            && my >= apps_start - 12.0
-                            && my <= apps_end + 12.0
+                            && my >= band_start - margin
+                            && my <= band_end + margin
                     }
                     DockPosition::Right => {
                         mx >= dock_rect.left - 16.0
-                            && my >= apps_start - 12.0
-                            && my <= apps_end + 12.0
+                            && my >= band_start - margin
+                            && my <= band_end + margin
                     }
                 }
             };
             if in_band {
                 let coord = if vertical { my } else { mx };
-                let center = apps_start + (i as f32 + 0.5) * base_slot;
+                let center = rest_apps_start + (i as f32 + 0.5) * slot;
                 fisheye_scale(coord - center, fisheye_sigma, max_scale)
             } else {
                 1.0
@@ -304,6 +502,40 @@ fn update_app_fisheye_springs(
     }
 
     animating
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn update_app_fisheye_springs(
+    pos: DockPosition,
+    dock_rect: D2D_RECT_F,
+    apps_start: f32,
+    base_slot: f32,
+    fisheye_sigma: f32,
+    mouse_pos: Option<(f32, f32)>,
+    is_hidden: bool,
+    dragging: bool,
+    cfg: &AppConfig,
+    dt: f32,
+    icon_springs: &mut [Spring],
+) -> bool {
+    let slot = effective_rest_slot(base_slot);
+    let apps_end = apps_start + icon_springs.len() as f32 * slot;
+    update_app_fisheye_springs_with_band(
+        pos,
+        dock_rect,
+        apps_start,
+        apps_start,
+        apps_end,
+        slot,
+        fisheye_sigma,
+        mouse_pos,
+        is_hidden,
+        dragging,
+        cfg,
+        dt,
+        icon_springs,
+    )
 }
 
 fn hovered_running_app_from_hits(
@@ -349,6 +581,8 @@ const HORIZ_MEDIA_WIDGET_W: f32 = 176.0;
 const HORIZ_MEDIA_WIDGET_SLOT: f32 = HORIZ_MEDIA_WIDGET_W + 8.0;
 const HORIZ_WEATHER_WIDGET_W: f32 = 74.0;
 const HORIZ_WEATHER_WIDGET_SLOT: f32 = HORIZ_WEATHER_WIDGET_W + 8.0;
+const HORIZ_STOCK_WIDGET_W: f32 = 96.0;
+const HORIZ_STOCK_WIDGET_SLOT: f32 = HORIZ_STOCK_WIDGET_W + 8.0;
 const HORIZ_AI_WIDGET_W: f32 = 86.0;
 const HORIZ_AI_WIDGET_SLOT: f32 = HORIZ_AI_WIDGET_W + 8.0;
 const HORIZ_TIMER_WIDGET_W: f32 = 84.0;
@@ -357,8 +591,6 @@ const HORIZ_SHELF_WIDGET_W: f32 = 68.0;
 const HORIZ_SHELF_WIDGET_SLOT: f32 = HORIZ_SHELF_WIDGET_W + 8.0;
 const HORIZ_AWAKE_WIDGET_W: f32 = 62.0;
 const HORIZ_AWAKE_WIDGET_SLOT: f32 = HORIZ_AWAKE_WIDGET_W + 8.0;
-const HORIZ_STOCK_WIDGET_W: f32 = 96.0;
-const HORIZ_STOCK_WIDGET_SLOT: f32 = HORIZ_STOCK_WIDGET_W + 8.0;
 const HORIZ_BATTERY_WIDGET_W: f32 = 66.0;
 const HORIZ_BATTERY_WIDGET_SLOT: f32 = HORIZ_BATTERY_WIDGET_W + 8.0;
 const HORIZ_TOOLS_WIDGET_W: f32 = 70.0;
@@ -369,9 +601,9 @@ const HORIZ_DND_WIDGET_SLOT: f32 = HORIZ_DND_WIDGET_W + 8.0;
 const VERT_STATS_H: f32 = 48.0;
 const VERT_MEDIA_SLOT: f32 = 36.0;
 const VERT_WEATHER_SLOT: f32 = 36.0;
+const VERT_STOCK_SLOT: f32 = 32.0;
 const VERT_DND_SLOT: f32 = 30.0;
 const VERT_AWAKE_SLOT: f32 = 32.0;
-const VERT_STOCK_SLOT: f32 = 32.0;
 const VERT_BATTERY_SLOT: f32 = 32.0;
 const VERT_AI_SLOT: f32 = 32.0;
 const VERT_TIMER_SLOT: f32 = 32.0;
@@ -385,10 +617,10 @@ struct DockWidgetFlags {
     want_awake: bool,
     want_battery: bool,
     want_weather: bool,
+    want_stock: bool,
     want_ai: bool,
     want_timer: bool,
     want_shelf: bool,
-    want_stock: bool,
     want_tools: bool,
     want_media: bool,
 }
@@ -401,14 +633,179 @@ impl DockWidgetFlags {
             want_awake: cfg.widget_awake.on_dock(),
             want_battery: cfg.dock_battery_enabled,
             want_weather: cfg.widget_weather.on_dock(),
+            want_stock: cfg.widget_stock.on_dock(),
             want_ai: cfg.widget_ai.on_dock(),
             want_timer: cfg.widget_timer.on_dock(),
             want_shelf: cfg.widget_shelf.on_dock(),
-            want_stock: cfg.widget_stock.on_dock(),
             want_tools: cfg.dock_quick_tools_enabled,
             want_media: cfg.widget_media.on_dock(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DockCoreElements {
+    show_start: bool,
+    show_search: bool,
+    show_audio: bool,
+    show_clock: bool,
+    show_tray: bool,
+    show_recycle_bin: bool,
+}
+
+impl Default for DockCoreElements {
+    fn default() -> Self {
+        Self {
+            show_start: true,
+            show_search: true,
+            show_audio: true,
+            show_clock: true,
+            show_tray: true,
+            show_recycle_bin: true,
+        }
+    }
+}
+
+impl DockCoreElements {
+    fn from_cfg(cfg: &AppConfig) -> Self {
+        Self {
+            show_start: cfg.dock_start_enabled,
+            show_search: cfg.dock_search_enabled,
+            show_audio: cfg.dock_audio_enabled,
+            show_clock: cfg.dock_clock_enabled,
+            show_tray: cfg.dock_tray_enabled,
+            show_recycle_bin: cfg.dock_recycle_bin_enabled,
+        }
+    }
+
+    fn has_left_controls(self) -> bool {
+        self.show_start || self.show_search
+    }
+
+    fn has_right_section(self, update_available: bool, stack_count: usize) -> bool {
+        self.show_tray || update_available || stack_count > 0 || self.show_recycle_bin
+    }
+
+    fn divider_layout(
+        self,
+        has_apps: bool,
+        has_middle: bool,
+        update_available: bool,
+        stack_count: usize,
+    ) -> DockDividerLayout {
+        let has_left = self.has_left_controls();
+        let has_right = self.has_right_section(update_available, stack_count);
+        DockDividerLayout {
+            show_left_divider: has_left && (has_apps || has_middle || has_right),
+            show_post_apps_gap: has_apps && (has_middle || has_right),
+            show_right_divider: has_right && (has_apps || has_middle),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DockDividerLayout {
+    show_left_divider: bool,
+    show_post_apps_gap: bool,
+    show_right_divider: bool,
+}
+
+impl DockWidgetFlags {
+    fn any_inline_widget(self) -> bool {
+        self.want_dnd
+            || self.want_awake
+            || self.want_battery
+            || self.want_weather
+            || self.want_stock
+            || self.want_ai
+            || self.want_timer
+            || self.want_shelf
+            || self.want_tools
+            || self.want_media
+    }
+}
+
+fn compute_horizontal_fixed_non_item_w_for_selection(
+    app_count: usize,
+    stack_count: usize,
+    stats_enabled: bool,
+    selected: DockWidgetFlags,
+    core: DockCoreElements,
+) -> (f32, DockDividerLayout) {
+    let has_apps = app_count > 0;
+    let has_middle =
+        core.show_audio || stats_enabled || selected.any_inline_widget() || core.show_clock;
+    let dividers = core.divider_layout(has_apps, has_middle, selected.has_update, stack_count);
+
+    let left_controls_w = (if core.show_start { 38.0 } else { 0.0 })
+        + (if core.show_search { 38.0 } else { 0.0 })
+        + (if dividers.show_left_divider { 12.0 } else { 0.0 });
+    let post_apps_gap = if dividers.show_post_apps_gap { 8.0 } else { 0.0 };
+    let audio_w = if core.show_audio { 44.0 } else { 0.0 };
+    let stats_w = if stats_enabled { HORIZ_STATS_W } else { 0.0 };
+    let widgets_w = (if selected.want_dnd { HORIZ_DND_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_awake { HORIZ_AWAKE_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_battery { HORIZ_BATTERY_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_weather { HORIZ_WEATHER_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_stock { HORIZ_STOCK_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_ai { HORIZ_AI_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_timer { HORIZ_TIMER_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_shelf { HORIZ_SHELF_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_tools { HORIZ_TOOLS_WIDGET_SLOT } else { 0.0 })
+        + (if selected.want_media { HORIZ_MEDIA_WIDGET_SLOT } else { 0.0 });
+    let clock_w = if core.show_clock { 96.0 } else { 0.0 };
+    let right_controls_w = (if dividers.show_right_divider { 10.0 } else { 0.0 })
+        + (if core.show_tray { 32.0 } else { 0.0 })
+        + (if selected.has_update { HORIZ_UPDATE_SLOT } else { 0.0 })
+        + (if core.show_recycle_bin { 36.0 } else { 0.0 });
+    let pad_x = 12.0f32;
+    let total = pad_x * 2.0
+        + left_controls_w
+        + post_apps_gap
+        + audio_w
+        + stats_w
+        + widgets_w
+        + clock_w
+        + right_controls_w;
+    (total, dividers)
+}
+
+fn compute_horizontal_fixed_w_for_selection(
+    app_count: usize,
+    stack_count: usize,
+    stats_enabled: bool,
+    selected: DockWidgetFlags,
+    core: DockCoreElements,
+) -> (f32, DockDividerLayout) {
+    let (non_item_w, dividers) = compute_horizontal_fixed_non_item_w_for_selection(
+        app_count,
+        stack_count,
+        stats_enabled,
+        selected,
+        core,
+    );
+    let stacks_w = compute_stack_strip_len(stack_count, false);
+    (non_item_w + stacks_w, dividers)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_horizontal_fixed_w_with_core(
+    stack_count: usize,
+    update_available: bool,
+    stats_enabled: bool,
+    core: DockCoreElements,
+) -> f32 {
+    compute_horizontal_fixed_w_for_selection(
+        1,
+        stack_count,
+        stats_enabled,
+        DockWidgetFlags {
+            has_update: update_available,
+            ..DockWidgetFlags::default()
+        },
+        core,
+    )
+    .0
 }
 
 fn compute_horizontal_fixed_w_with_stats(
@@ -416,14 +813,12 @@ fn compute_horizontal_fixed_w_with_stats(
     update_available: bool,
     stats_enabled: bool,
 ) -> f32 {
-    let left_controls_w = 88.0f32; // Start + Search + divider
-    let audio_w = 44.0f32;
-    let stats_w = if stats_enabled { HORIZ_STATS_W } else { 0.0 };
-    let clock_w = 96.0f32;
-    let right_controls_w = 78.0f32 + if update_available { HORIZ_UPDATE_SLOT } else { 0.0 };
-    let stacks_w = compute_stack_strip_len(stack_count, false);
-    let pad_x = 12.0f32;
-    pad_x * 2.0 + left_controls_w + 8.0 + audio_w + stats_w + clock_w + right_controls_w + stacks_w
+    compute_horizontal_fixed_w_with_core(
+        stack_count,
+        update_available,
+        stats_enabled,
+        DockCoreElements::default(),
+    )
 }
 
 #[allow(dead_code)]
@@ -449,15 +844,84 @@ struct HorizontalDockWidgetsBudget {
     show_awake: bool,
     show_battery: bool,
     show_weather: bool,
+    show_stock: bool,
     show_ai: bool,
     show_timer: bool,
     show_shelf: bool,
-    show_stock: bool,
     show_tools: bool,
     show_media: bool,
+    dividers: DockDividerLayout,
+    fixed_non_item_w: f32,
     fixed_w: f32,
+    app_slot: f32,
+    app_icon_base: f32,
+    mag_gain: f32,
+    stack_slot: f32,
+    stack_gap: f32,
+    stack_icon_base: f32,
+    stacks_total_w: f32,
+    avail_apps_w: f32,
 }
 
+fn compute_horizontal_items_metrics(
+    app_count: usize,
+    stack_count: usize,
+    avail_items_w: f32,
+    dock_h: f32,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let n_apps = app_count as f32;
+    let n_stacks = stack_count.min(MAX_DOCK_STACKS) as f32;
+    let ideal_app = 40.0_f32;
+    let ideal_stack = HORIZ_STACK_SLOT;
+    let ideal_gap = if n_stacks > 0.0 { STACK_STRIP_GAP } else { 0.0 };
+    let ideal_total = n_apps * ideal_app + ideal_gap + n_stacks * ideal_stack;
+
+    let avail = avail_items_w.max(0.0);
+    let (app_slot, stack_slot, stack_gap) = if ideal_total <= avail || ideal_total <= 0.0 {
+        (ideal_app, ideal_stack, ideal_gap)
+    } else {
+        let ratio = (avail / ideal_total).clamp(0.0, 1.0);
+        let gap = ideal_gap * ratio;
+        let remaining = (avail - gap).max(0.0);
+        let weighted = n_apps * ideal_app + n_stacks * ideal_stack;
+        let slot_ratio = if weighted > 0.0 {
+            (remaining / weighted).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (
+            (ideal_app * slot_ratio).max(1.0),
+            (ideal_stack * slot_ratio).max(1.0),
+            gap,
+        )
+    };
+
+    let app_icon_base = (app_slot - 8.0).clamp(12.0, 32.0).min(app_slot);
+    let max_stack_icon = (dock_h - 14.0).clamp(14.0, 29.0);
+    let stack_icon_base = (stack_slot - 6.0)
+        .clamp(12.0, max_stack_icon)
+        .min(stack_slot);
+    let shrink_ratio = (app_slot / ideal_app).clamp(0.0, 1.0);
+    let mag_gain = 26.0 * shrink_ratio;
+    let stacks_total_w = if n_stacks > 0.0 {
+        stack_gap + n_stacks * stack_slot
+    } else {
+        0.0
+    };
+    let avail_apps_w = (avail - stacks_total_w).max(0.0);
+    (
+        app_slot,
+        app_icon_base,
+        mag_gain,
+        stack_slot,
+        stack_gap,
+        stack_icon_base,
+        stacks_total_w,
+        avail_apps_w,
+    )
+}
+
+#[allow(dead_code)]
 fn compute_horizontal_dock_widgets_budget(
     stack_count: usize,
     app_count: usize,
@@ -465,76 +929,186 @@ fn compute_horizontal_dock_widgets_budget(
     stats_enabled: bool,
     flags: DockWidgetFlags,
 ) -> HorizontalDockWidgetsBudget {
-    let mut fixed_w = compute_horizontal_fixed_w_with_stats(stack_count, false, false);
+    compute_horizontal_dock_widgets_budget_with_core(
+        stack_count,
+        app_count,
+        max_dock_w,
+        48.0,
+        stats_enabled,
+        flags,
+        DockCoreElements::default(),
+    )
+}
+
+fn compute_horizontal_dock_widgets_budget_with_core(
+    stack_count: usize,
+    app_count: usize,
+    max_dock_w: f32,
+    dock_h: f32,
+    stats_enabled: bool,
+    flags: DockWidgetFlags,
+    core: DockCoreElements,
+) -> HorizontalDockWidgetsBudget {
     let min_apps_w = (app_count as f32) * 22.0;
+    let mut show_stats = false;
+    let mut selected = DockWidgetFlags::default();
 
-    let mut try_add = |want: bool, slot: f32| -> bool {
-        if want && fixed_w + slot + min_apps_w <= max_dock_w {
-            fixed_w += slot;
-            true
-        } else {
-            false
+    if stats_enabled {
+        let (cand_w, _) = compute_horizontal_fixed_w_for_selection(
+            app_count,
+            stack_count,
+            true,
+            selected,
+            core,
+        );
+        if cand_w + min_apps_w <= max_dock_w {
+            show_stats = true;
         }
-    };
+    }
 
-    let show_stats = try_add(stats_enabled, HORIZ_STATS_W);
-    let show_update_btn = try_add(flags.has_update, HORIZ_UPDATE_SLOT);
-    let show_dnd = try_add(flags.want_dnd, HORIZ_DND_WIDGET_SLOT);
-    let show_awake = try_add(flags.want_awake, HORIZ_AWAKE_WIDGET_SLOT);
-    let show_battery = try_add(flags.want_battery, HORIZ_BATTERY_WIDGET_SLOT);
-    let show_weather = try_add(flags.want_weather, HORIZ_WEATHER_WIDGET_SLOT);
-    let show_ai = try_add(flags.want_ai, HORIZ_AI_WIDGET_SLOT);
-    let show_timer = try_add(flags.want_timer, HORIZ_TIMER_WIDGET_SLOT);
-    let show_shelf = try_add(flags.want_shelf, HORIZ_SHELF_WIDGET_SLOT);
-    let show_stock = try_add(flags.want_stock, HORIZ_STOCK_WIDGET_SLOT);
-    let show_tools = try_add(flags.want_tools, HORIZ_TOOLS_WIDGET_SLOT);
-    let show_media = try_add(flags.want_media, HORIZ_MEDIA_WIDGET_SLOT);
+    macro_rules! try_horiz {
+        ($field:ident) => {
+            if flags.$field {
+                let mut candidate = selected;
+                candidate.$field = true;
+                let (cand_w, _) = compute_horizontal_fixed_w_for_selection(
+                    app_count,
+                    stack_count,
+                    show_stats,
+                    candidate,
+                    core,
+                );
+                if cand_w + min_apps_w <= max_dock_w {
+                    selected.$field = true;
+                }
+            }
+        };
+    }
+
+    try_horiz!(has_update);
+    try_horiz!(want_dnd);
+    try_horiz!(want_awake);
+    try_horiz!(want_battery);
+    try_horiz!(want_weather);
+    try_horiz!(want_stock);
+    try_horiz!(want_ai);
+    try_horiz!(want_timer);
+    try_horiz!(want_shelf);
+    try_horiz!(want_tools);
+    try_horiz!(want_media);
+
+    let (fixed_non_item_w, dividers) = compute_horizontal_fixed_non_item_w_for_selection(
+        app_count,
+        stack_count,
+        show_stats,
+        selected,
+        core,
+    );
+    let avail_items_w = (max_dock_w - fixed_non_item_w).max(0.0);
+    let (
+        app_slot,
+        app_icon_base,
+        mag_gain,
+        stack_slot,
+        stack_gap,
+        stack_icon_base,
+        stacks_total_w,
+        avail_apps_w,
+    ) = compute_horizontal_items_metrics(app_count, stack_count, avail_items_w, dock_h);
+    let fixed_w = fixed_non_item_w + stacks_total_w;
 
     HorizontalDockWidgetsBudget {
         show_stats,
-        show_update_btn,
-        show_dnd,
-        show_awake,
-        show_battery,
-        show_weather,
-        show_ai,
-        show_timer,
-        show_shelf,
-        show_stock,
-        show_tools,
-        show_media,
+        show_update_btn: selected.has_update,
+        show_dnd: selected.want_dnd,
+        show_awake: selected.want_awake,
+        show_battery: selected.want_battery,
+        show_weather: selected.want_weather,
+        show_stock: selected.want_stock,
+        show_ai: selected.want_ai,
+        show_timer: selected.want_timer,
+        show_shelf: selected.want_shelf,
+        show_tools: selected.want_tools,
+        show_media: selected.want_media,
+        dividers,
+        fixed_non_item_w,
         fixed_w,
+        app_slot,
+        app_icon_base,
+        mag_gain,
+        stack_slot,
+        stack_gap,
+        stack_icon_base,
+        stacks_total_w,
+        avail_apps_w,
     }
 }
 
-fn compute_vertical_fixed_non_item_h_with_options(
+fn compute_vertical_fixed_non_item_h_for_selection(
+    item_count: usize,
     stats_enabled: bool,
     selected: DockWidgetFlags,
-) -> f32 {
+    stack_count: usize,
+    core: DockCoreElements,
+) -> (f32, DockDividerLayout) {
+    let has_apps = item_count > 0;
+    let has_middle =
+        core.show_audio || stats_enabled || selected.any_inline_widget() || core.show_clock;
+    let dividers = core.divider_layout(has_apps, has_middle, selected.has_update, stack_count);
+
     let pad_y = 10.0f32;
-    let top_controls_h = 78.0f32; // Start (34) + Search (34) + divider (10)
-    let audio_h = 36.0f32;
+    let top_controls_h = (if core.show_start { 34.0 } else { 0.0 })
+        + (if core.show_search { 34.0 } else { 0.0 })
+        + (if dividers.show_left_divider { 10.0 } else { 0.0 });
+    let post_apps_gap = if dividers.show_post_apps_gap { 6.0 } else { 0.0 };
+    let audio_h = if core.show_audio { 36.0 } else { 0.0 };
     let stats_h = if stats_enabled { VERT_STATS_H } else { 0.0 };
     let widgets_h = (if selected.want_media { VERT_MEDIA_SLOT } else { 0.0 })
         + (if selected.want_weather { VERT_WEATHER_SLOT } else { 0.0 })
+        + (if selected.want_stock { VERT_STOCK_SLOT } else { 0.0 })
         + (if selected.want_ai { VERT_AI_SLOT } else { 0.0 })
         + (if selected.want_timer { VERT_TIMER_SLOT } else { 0.0 })
         + (if selected.want_shelf { VERT_SHELF_SLOT } else { 0.0 })
         + (if selected.want_awake { VERT_AWAKE_SLOT } else { 0.0 })
-        + (if selected.want_stock { VERT_STOCK_SLOT } else { 0.0 })
         + (if selected.want_battery { VERT_BATTERY_SLOT } else { 0.0 })
         + (if selected.want_tools { VERT_TOOLS_SLOT } else { 0.0 })
         + (if selected.want_dnd { VERT_DND_SLOT } else { 0.0 });
-    let clock_h = 36.0f32; // compact 2-line Clock
-    let bottom_controls_h = 72.0f32 + if selected.has_update { VERT_UPDATE_SLOT } else { 0.0 };
-    pad_y * 2.0
+    let clock_h = if core.show_clock { 36.0 } else { 0.0 };
+    let bottom_controls_h = (if dividers.show_right_divider { 10.0 } else { 0.0 })
+        + (if core.show_tray { 28.0 } else { 0.0 })
+        + (if selected.has_update { VERT_UPDATE_SLOT } else { 0.0 })
+        + (if core.show_recycle_bin { 34.0 } else { 0.0 });
+    let total = pad_y * 2.0
         + top_controls_h
-        + 6.0
+        + post_apps_gap
         + audio_h
         + stats_h
         + widgets_h
         + clock_h
-        + bottom_controls_h
+        + bottom_controls_h;
+    (total, dividers)
+}
+
+fn compute_vertical_fixed_non_item_h_with_core(
+    stats_enabled: bool,
+    selected: DockWidgetFlags,
+    stack_count: usize,
+    core: DockCoreElements,
+) -> f32 {
+    compute_vertical_fixed_non_item_h_for_selection(1, stats_enabled, selected, stack_count, core).0
+}
+
+#[allow(dead_code)]
+fn compute_vertical_fixed_non_item_h_with_options(
+    stats_enabled: bool,
+    selected: DockWidgetFlags,
+) -> f32 {
+    compute_vertical_fixed_non_item_h_with_core(
+        stats_enabled,
+        selected,
+        0,
+        DockCoreElements::default(),
+    )
 }
 
 #[cfg(test)]
@@ -577,7 +1151,7 @@ fn build_stack_hit_zones(
     let step = slot_step.max(1.0);
     for (idx, stack) in stacks.iter().take(MAX_DOCK_STACKS).enumerate() {
         let tip = if stack.name.trim().is_empty() {
-            tr!("Folder").to_string()
+            "Folder".to_string()
         } else {
             stack.name.clone()
         };
@@ -635,17 +1209,19 @@ struct VerticalDockBudget {
     stacks_total_h: f32,
     avail_apps_h: f32,
     fixed_non_item_h: f32,
+    show_stats: bool,
     show_update_btn: bool,
     show_dnd: bool,
     show_awake: bool,
     show_battery: bool,
     show_weather: bool,
+    show_stock: bool,
     show_ai: bool,
     show_timer: bool,
     show_shelf: bool,
-    show_stock: bool,
     show_tools: bool,
     show_media: bool,
+    dividers: DockDividerLayout,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -655,7 +1231,9 @@ fn compute_vertical_dock_budget_for_avail(
     avail_items_h: f32,
     dock_w: f32,
     fixed_non_item_h: f32,
+    show_stats: bool,
     selected: DockWidgetFlags,
+    dividers: DockDividerLayout,
 ) -> VerticalDockBudget {
     let n_apps = item_count as f32;
     let n_stacks = stack_count.min(MAX_DOCK_STACKS) as f32;
@@ -688,7 +1266,7 @@ fn compute_vertical_dock_budget_for_avail(
     let app_icon_base = (app_slot - 8.0).clamp(12.0, max_app_icon).min(app_slot);
     let max_stack_icon = (dock_w - 14.0).clamp(14.0, 28.0);
     let stack_icon_base = (stack_slot - 6.0).clamp(12.0, max_stack_icon).min(stack_slot);
-    let shrink_ratio = (app_slot / ideal_app).clamp(0.45, 1.0);
+    let shrink_ratio = (app_slot / ideal_app).clamp(0.0, 1.0);
     let mag_gain = 26.0 * shrink_ratio;
     let stacks_total_h = if n_stacks > 0.0 {
         stack_gap + n_stacks * stack_slot
@@ -707,29 +1285,38 @@ fn compute_vertical_dock_budget_for_avail(
         stacks_total_h,
         avail_apps_h,
         fixed_non_item_h,
+        show_stats,
         show_update_btn: selected.has_update,
         show_dnd: selected.want_dnd,
         show_awake: selected.want_awake,
         show_battery: selected.want_battery,
         show_weather: selected.want_weather,
+        show_stock: selected.want_stock,
         show_ai: selected.want_ai,
         show_timer: selected.want_timer,
         show_shelf: selected.want_shelf,
-        show_stock: selected.want_stock,
         show_tools: selected.want_tools,
         show_media: selected.want_media,
+        dividers,
     }
 }
 
-fn vertical_budget_fits(
+fn vertical_budget_fits_with_core(
     item_count: usize,
     stack_count: usize,
     max_dock_h: f32,
     dock_w: f32,
     stats_enabled: bool,
     selected: DockWidgetFlags,
+    core: DockCoreElements,
 ) -> Option<VerticalDockBudget> {
-    let fixed = compute_vertical_fixed_non_item_h_with_options(stats_enabled, selected);
+    let (fixed, dividers) = compute_vertical_fixed_non_item_h_for_selection(
+        item_count,
+        stats_enabled,
+        selected,
+        stack_count,
+        core,
+    );
     if max_dock_h < fixed {
         return None;
     }
@@ -740,7 +1327,9 @@ fn vertical_budget_fits(
         avail,
         dock_w,
         fixed,
+        stats_enabled,
         selected,
+        dividers,
     );
     let stacks_ok = stack_count == 0 || b.stack_slot >= 12.0;
     let total_h = fixed + b.stacks_total_h + (item_count as f32) * b.app_slot;
@@ -756,6 +1345,7 @@ fn vertical_budget_fits(
 /// (Start, Search, Control Center, Stats, Clock, Tray, Recycle Bin) never clip on short/scaled displays.
 /// Optional slots are included greedily in priority order only when `stack_slot >= 12.0`
 /// (if stacks exist) and total capsule height `<= max_dock_h`.
+#[allow(dead_code)]
 fn compute_vertical_dock_budget_with_widgets(
     item_count: usize,
     stack_count: usize,
@@ -764,20 +1354,52 @@ fn compute_vertical_dock_budget_with_widgets(
     stats_enabled: bool,
     want: DockWidgetFlags,
 ) -> VerticalDockBudget {
+    compute_vertical_dock_budget_with_core(
+        item_count,
+        stack_count,
+        max_dock_h,
+        dock_w,
+        stats_enabled,
+        want,
+        DockCoreElements::default(),
+    )
+}
+
+fn compute_vertical_dock_budget_with_core(
+    item_count: usize,
+    stack_count: usize,
+    max_dock_h: f32,
+    dock_w: f32,
+    stats_enabled: bool,
+    want: DockWidgetFlags,
+    core: DockCoreElements,
+) -> VerticalDockBudget {
     let mut selected = DockWidgetFlags::default();
+    let show_stats = stats_enabled
+        && vertical_budget_fits_with_core(
+            item_count,
+            stack_count,
+            max_dock_h,
+            dock_w,
+            true,
+            selected,
+            core,
+        )
+        .is_some();
 
     macro_rules! try_vert {
         ($field:ident) => {
             if want.$field {
                 let mut candidate = selected;
                 candidate.$field = true;
-                if vertical_budget_fits(
+                if vertical_budget_fits_with_core(
                     item_count,
                     stack_count,
                     max_dock_h,
                     dock_w,
-                    stats_enabled,
+                    show_stats,
                     candidate,
+                    core,
                 )
                 .is_some()
                 {
@@ -795,11 +1417,16 @@ fn compute_vertical_dock_budget_with_widgets(
     try_vert!(want_ai);
     try_vert!(want_timer);
     try_vert!(want_shelf);
-    try_vert!(want_stock);
     try_vert!(want_tools);
     try_vert!(want_media);
 
-    let fixed = compute_vertical_fixed_non_item_h_with_options(stats_enabled, selected);
+    let (fixed, dividers) = compute_vertical_fixed_non_item_h_for_selection(
+        item_count,
+        show_stats,
+        selected,
+        stack_count,
+        core,
+    );
     let avail = (max_dock_h - fixed).max(0.0);
     compute_vertical_dock_budget_for_avail(
         item_count,
@@ -807,7 +1434,9 @@ fn compute_vertical_dock_budget_with_widgets(
         avail,
         dock_w,
         fixed,
+        show_stats,
         selected,
+        dividers,
     )
 }
 
@@ -932,7 +1561,7 @@ impl DockPointerState {
         }
 
         let pinned_count = items.iter().filter(|it| it.is_pinned).count();
-        let slot_step = base_slot.max(18.0);
+        let slot_step = effective_rest_slot(base_slot);
         let Some(drag) = self.drag.as_mut() else {
             return (false, None);
         };
@@ -1040,6 +1669,7 @@ fn compute_drag_target_index(drag_pos: f32, pinned_slots: &[(String, f32)]) -> O
 
 /// Computes adaptive `(base_slot, icon_base, mag_slot_gain)` along the Dock's primary axis,
 /// smoothly shrinking slot spacing when many apps are pinned on shorter screens so nothing clips.
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_app_slot_metrics(
     item_count: usize,
     avail_apps_len: f32,
@@ -1047,18 +1677,19 @@ fn compute_app_slot_metrics(
     vertical: bool,
 ) -> (f32, f32, f32) {
     let ideal_slot = 40.0_f32;
-    let base_slot = if item_count > 0 && (item_count as f32 * ideal_slot) > avail_apps_len {
-        (avail_apps_len / item_count as f32).clamp(22.0, ideal_slot)
+    let avail = avail_apps_len.max(0.0);
+    let base_slot = if item_count > 0 && (item_count as f32 * ideal_slot) > avail {
+        (avail / item_count as f32).clamp(1.0, ideal_slot)
     } else {
         ideal_slot
     };
     let max_icon = if vertical {
-        (dock_thickness - 10.0).clamp(22.0, 32.0)
+        (dock_thickness - 10.0).clamp(16.0, 32.0)
     } else {
         32.0
     };
-    let icon_base = (base_slot - 8.0).clamp(18.0, max_icon);
-    let shrink_ratio = (base_slot / ideal_slot).clamp(0.45, 1.0);
+    let icon_base = (base_slot - 8.0).clamp(12.0, max_icon).min(base_slot);
+    let shrink_ratio = (base_slot / ideal_slot).clamp(0.0, 1.0);
     let mag_slot_gain = 26.0 * shrink_ratio;
     (base_slot, icon_base, mag_slot_gain)
 }
@@ -1125,6 +1756,7 @@ pub struct DockView {
     pub dock_rect: D2D_RECT_F,
     pub is_hidden: bool,
     update_tag: Option<String>,
+    app_badges: HashMap<String, u32>,
     hide_spring: Spring,
     last_overlap_check: Instant,
     has_overlap: bool,
@@ -1152,8 +1784,11 @@ pub struct DockView {
     hits: Vec<HitZone>,
     hovered_tooltip: Option<(String, f32, f32, f32)>,
     pub tooltip_rect: Option<D2D_RECT_F>,
-    apps_start_axis: f32,
+    apps_start_axis: Option<f32>,
+    rest_apps_start_axis: Option<f32>,
+    apps_end_axis: Option<f32>,
     current_base_slot: f32,
+    last_vertical: bool,
     pinned_slot_centers: Vec<(String, f32)>,
     pointer: DockPointerState,
     fmt_label: IDWriteTextFormat,
@@ -1172,6 +1807,7 @@ pub struct DockView {
     fmt_stock_name: IDWriteTextFormat,
     fmt_stock_pct: IDWriteTextFormat,
     fmt_tip: IDWriteTextFormat,
+    fmt_badge: IDWriteTextFormat,
 }
 
 fn apply_update_tag(state: &mut Option<String>, tag: Option<String>) -> bool {
@@ -1181,6 +1817,123 @@ fn apply_update_tag(state: &mut Option<String>, tag: Option<String>) -> bool {
         *state = tag;
         true
     }
+}
+
+/// Normalizes an application display name, executable name, or AUMID fragment into a
+/// canonical lowercase key for matching Windows toast notifications to Dock icons.
+pub fn normalize_badge_app_key(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(stripped) = s.strip_suffix(".exe") {
+        s = stripped.to_string();
+    }
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.as_str() {
+        "google chrome" | "chrome" => "chrome".to_string(),
+        "microsoft edge" | "msedge" | "edge" => "edge".to_string(),
+        "ms teams" | "msteams" | "microsoft teams" | "teams" => "teams".to_string(),
+        "visual studio code" | "vscode" | "code" => "code".to_string(),
+        "mozilla firefox" | "firefox" => "firefox".to_string(),
+        "mozilla thunderbird" | "thunderbird" => "thunderbird".to_string(),
+        "telegram desktop" | "telegram" => "telegram".to_string(),
+        "outlook new" | "olk" | "microsoft outlook" | "outlook" => "outlook".to_string(),
+        "whatsapp root" | "whatsapp" => "whatsapp".to_string(),
+        _ => collapsed,
+    }
+}
+
+pub fn badge_keys_for_app_item(item: &DockAppItem) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    let mut push_candidate = |k: String| {
+        if !k.is_empty() && !candidates.contains(&k) {
+            candidates.push(k);
+        }
+    };
+    let name_key = normalize_badge_app_key(&item.name);
+    push_candidate(name_key.clone());
+    if let Some(last_tok) = name_key.split_whitespace().last() {
+        push_candidate(last_tok.to_string());
+    }
+    let path_hint = if !item.exe_path.is_empty() {
+        item.exe_path.as_str()
+    } else {
+        item.launch_target.as_str()
+    };
+    if !path_hint.is_empty() {
+        if let Some(stem) = Path::new(path_hint).file_stem().and_then(|s| s.to_str()) {
+            let stem_key = normalize_badge_app_key(stem);
+            push_candidate(stem_key.clone());
+            if let Some(last_tok) = stem_key.split_whitespace().last() {
+                push_candidate(last_tok.to_string());
+            }
+        }
+    }
+    candidates
+}
+
+fn badge_count_for_item(item: &DockAppItem, badges: &HashMap<String, u32>) -> u32 {
+    if badges.is_empty() {
+        return 0;
+    }
+    let candidates = badge_keys_for_app_item(item);
+
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut total: u32 = 0;
+    for (raw_k, &count) in badges {
+        if count == 0 {
+            continue;
+        }
+        let norm_k = normalize_badge_app_key(raw_k);
+        if norm_k.is_empty() || seen_keys.contains(&norm_k) {
+            continue;
+        }
+        if candidates.iter().any(|c| c == &norm_k) {
+            seen_keys.insert(norm_k);
+            total = total.saturating_add(count);
+        }
+    }
+    total
+}
+
+fn format_badge_count(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1..=99 => Some(count.to_string()),
+        _ => Some("99+".to_string()),
+    }
+}
+
+fn badge_pill_rect(
+    icon_rect: D2D_RECT_F,
+    text: &str,
+    host_width: f32,
+    host_height: f32,
+) -> D2D_RECT_F {
+    let icon_size = (icon_rect.right - icon_rect.left).max(16.0);
+    let h = (15.5 + ((icon_size - 36.0) / 28.0).clamp(0.0, 1.0) * 1.0).clamp(15.5, 16.5);
+    let w = match text.len() {
+        0 | 1 => h,
+        2 => (h + 5.0).clamp(20.5, 22.0),
+        _ => (h + 8.0).clamp(23.5, 24.5),
+    };
+    let raw_x = icon_rect.right - w * 0.78;
+    let raw_y = icon_rect.top - h * 0.18;
+    let margin = 2.0;
+    let max_x = (host_width - w - margin).max(margin);
+    let max_y = (host_height - h - margin).max(margin);
+    rect_f(raw_x.clamp(margin, max_x), raw_y.clamp(margin, max_y), w, h)
 }
 
 impl DockView {
@@ -1296,12 +2049,14 @@ impl DockView {
                 false,
             )?,
             fmt_tip: gfx.create_text_format(11.5, FontWeight::SemiBold, TextAlign::Center, false)?,
+            fmt_badge: gfx.create_text_format(9.5, FontWeight::Bold, TextAlign::Center, false)?,
             surface,
             host_width: host_width as f32 / dpi_scale,
             host_height: host_height as f32 / dpi_scale,
             dock_rect: rect_f(0.0, 0.0, 0.0, 0.0),
             is_hidden: false,
             update_tag: None,
+            app_badges: HashMap::new(),
             hide_spring: Spring::smooth(0.0),
             last_overlap_check: Instant::now(),
             has_overlap: false,
@@ -1333,8 +2088,11 @@ impl DockView {
             hits: Vec::new(),
             hovered_tooltip: None,
             tooltip_rect: None,
-            apps_start_axis: 0.0,
+            apps_start_axis: None,
+            rest_apps_start_axis: None,
+            apps_end_axis: None,
             current_base_slot: 40.0,
+            last_vertical: false,
             pinned_slot_centers: Vec::new(),
             pointer: DockPointerState::default(),
         })
@@ -1353,6 +2111,15 @@ impl DockView {
         apply_update_tag(&mut self.update_tag, tag)
     }
 
+    pub fn set_app_badges(&mut self, badges: HashMap<String, u32>) -> bool {
+        if self.app_badges == badges {
+            false
+        } else {
+            self.app_badges = badges;
+            true
+        }
+    }
+
     /// Resets transient hover, drag, and droplet spring state when the Dock moves to a new edge
     /// so the droplet and magnification snap cleanly to the new orientation axis.
     pub fn reset_for_edge_change(&mut self) {
@@ -1366,7 +2133,9 @@ impl DockView {
         self.tooltip_rect = None;
         self.hits.clear();
         self.pinned_slot_centers.clear();
-        self.apps_start_axis = 0.0;
+        self.apps_start_axis = None;
+        self.rest_apps_start_axis = None;
+        self.apps_end_axis = None;
         self.current_base_slot = 40.0;
         for sp in &mut self.icon_springs {
             sp.snap(1.0);
@@ -1447,11 +2216,20 @@ impl DockView {
         items: &[DockAppItem],
     ) -> Option<(String, usize)> {
         self.set_mouse(Some((x, y)));
-        let strip_start = if self.apps_start_axis > 0.0 {
-            self.apps_start_axis
-        } else {
-            self.dock_rect.left + 100.0
-        };
+        let vertical = self
+            .pointer
+            .drag
+            .as_ref()
+            .map(|d| d.vertical)
+            .unwrap_or(self.last_vertical);
+        let strip_start = self
+            .apps_start_axis
+            .filter(|v| v.is_finite())
+            .unwrap_or(if vertical {
+                self.dock_rect.top + 88.0
+            } else {
+                self.dock_rect.left + 100.0
+            });
         let (became_active, reorder) = self.pointer.on_mouse_move(
             x,
             y,
@@ -1459,7 +2237,7 @@ impl DockView {
             items,
             &self.pinned_slot_centers,
             strip_start,
-            self.current_base_slot,
+            effective_rest_slot(self.current_base_slot),
         );
         if became_active {
             self.hovered_tooltip = None;
@@ -1600,6 +2378,7 @@ impl DockView {
     }
 
     /// Advances springs & auto-hide state; returns true if another frame should render.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         dt: f32,
@@ -1608,20 +2387,22 @@ impl DockView {
         cursor_at_dock_edge: bool,
         popup_open: bool,
         suppressed_fullscreen: bool,
+        active_mon_bounds: RECT,
     ) -> bool {
         let mut animating = false;
         let pos = cfg.dock_position;
         let vertical = pos.is_vertical();
+        self.last_vertical = vertical;
 
         if self.icon_springs.len() != items.len() {
             self.icon_springs
                 .resize(items.len(), Spring::dock_fisheye(1.0));
         }
 
-        // Smart Auto-Hide check every 250ms — hide ONLY when an app on the primary monitor is maximized
+        // Smart Auto-Hide check every 250ms — hide ONLY when an app on the active Dock monitor is maximized
         if cfg.smart_auto_hide && self.last_overlap_check.elapsed().as_millis() >= 250 {
             self.last_overlap_check = Instant::now();
-            self.has_overlap = any_maximized_app_on_primary();
+            self.has_overlap = any_maximized_app_on_monitor(items, active_mon_bounds);
         } else if !cfg.smart_auto_hide {
             self.has_overlap = false;
         }
@@ -1650,20 +2431,26 @@ impl DockView {
         }
 
         // Compute fisheye spring targets from rest centers (immune to edge wobble) along X or Y
-        let base_slot = self.current_base_slot.max(22.0);
-        let apps_start = if self.apps_start_axis > 0.0 {
-            self.apps_start_axis
-        } else if vertical {
-            self.dock_rect.top + 88.0
-        } else {
-            self.dock_rect.left + 100.0
-        };
-        let fisheye_sigma = (86.0 * (base_slot / 40.0).clamp(0.65, 1.0)).max(54.0);
+        let (rest_apps_start, band_start, band_end, base_slot, fisheye_sigma) =
+            resolve_dock_fisheye_params(
+                pos,
+                self.dock_rect,
+                self.rest_apps_start_axis,
+                self.apps_start_axis,
+                self.apps_end_axis,
+                self.current_base_slot,
+                items.len(),
+                cfg.dock_stacks.len(),
+                self.update_tag.is_some(),
+                cfg,
+            );
 
-        if update_app_fisheye_springs(
+        if update_app_fisheye_springs_with_band(
             pos,
             self.dock_rect,
-            apps_start,
+            rest_apps_start,
+            band_start,
+            band_end,
             base_slot,
             fisheye_sigma,
             self.mouse_pos,
@@ -1809,42 +2596,33 @@ impl DockView {
         let clock_w = 96.0f32;
         let pad_x = 12.0f32;
         let max_dock_w = (self.host_width - 16.0).max(0.0);
-        let budget = compute_horizontal_dock_widgets_budget(
+        let core = DockCoreElements::from_cfg(cfg);
+        let budget = compute_horizontal_dock_widgets_budget_with_core(
             cfg.dock_stacks.len(),
             items.len(),
             max_dock_w,
+            dock_h,
             cfg.dock_stats_enabled,
             DockWidgetFlags::from_cfg(cfg, self.update_tag.is_some()),
+            core,
         );
         let show_update_btn = budget.show_update_btn;
         let fixed_w = budget.fixed_w;
-        let avail_apps_w = (max_dock_w - fixed_w).max(0.0);
-        let (base_slot, icon_base, mag_gain) =
-            compute_app_slot_metrics(items.len(), avail_apps_w, dock_h, false);
+        let avail_apps_w = budget.avail_apps_w;
+        let base_slot = budget.app_slot;
+        let icon_base = budget.app_icon_base;
+        let mag_gain = budget.mag_gain;
         self.current_base_slot = base_slot;
+        self.last_vertical = false;
 
         // Calculate live slot widths (so dock sides glide smoothly in exact lockstep with icons!)
-        let mut slot_widths: Vec<f32> = Vec::with_capacity(items.len());
-        let mut apps_total_w = 0.0f32;
-        let mut extra_w = 0.0f32;
-        for i in 0..items.len() {
-            let sc = self.icon_springs.get(i).map(|s| s.value).unwrap_or(1.0);
-            let grow = (sc - 1.0) * mag_gain;
-            extra_w += grow;
-            slot_widths.push(base_slot + grow);
-            apps_total_w += base_slot + grow;
-        }
-        // Keep magnified horizontal dock strictly inside monitor bounds on very crowded docks
-        if apps_total_w > avail_apps_w && extra_w > 0.5 {
-            let rest_w = items.len() as f32 * base_slot;
-            let allowed_extra = (avail_apps_w - rest_w).max(0.0);
-            let scale = (allowed_extra / extra_w).clamp(0.0, 1.0);
-            apps_total_w = 0.0;
-            for w in &mut slot_widths {
-                *w = base_slot + (*w - base_slot) * scale;
-                apps_total_w += *w;
-            }
-        }
+        let (slot_widths, apps_total_w) = compute_active_app_slots(
+            items.len(),
+            base_slot,
+            mag_gain,
+            avail_apps_w,
+            &self.icon_springs,
+        );
 
         let total_w = fixed_w + apps_total_w;
         self.dock_rect = compute_dock_capsule_rect(
@@ -1856,6 +2634,19 @@ impl DockView {
             cfg.dock_bottom_gap,
             self.hide_spring.value,
         );
+        let rest_dock_rect = compute_dock_capsule_rect(
+            pos,
+            self.host_width,
+            self.host_height,
+            fixed_w + items.len() as f32 * base_slot,
+            dock_h,
+            cfg.dock_bottom_gap,
+            self.hide_spring.value,
+        );
+        let leading_offset = compute_app_strip_leading_offset(false, core, budget.dividers);
+        self.apps_start_axis = Some(self.dock_rect.left + leading_offset);
+        self.rest_apps_start_axis = Some(rest_dock_rect.left + leading_offset);
+        self.apps_end_axis = Some(self.dock_rect.left + leading_offset + apps_total_w);
         let x0 = self.dock_rect.left;
         let y0 = self.dock_rect.top;
 
@@ -1881,63 +2672,75 @@ impl DockView {
                 self.host_height - y0
             };
 
-            // 1. Windows Start button
-            let start_h = util_max_h.min(36.0);
-            let start_rect = rect_f(cx, mid_y - start_h * 0.5, 36.0, start_h);
-            let start_hit = rect_f(cx - 4.0, hit_y_top, 42.0, hit_y_h);
-            if self.is_hovered(start_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, start_rect, 9.0);
-                }
-                self.hovered_tooltip = Some((tr!("Start").into(), start_rect.left + 18.0, mid_y, 0.0));
-            }
-            self.draw_start_glyph(start_rect.left + 18.0, mid_y);
-            self.hits.push(HitZone {
-                rect: start_hit,
-                visual_rect: start_rect,
-                action: DockAction::ToggleStartMenu,
-                accent: (0.18, 0.62, 1.0),
-                tooltip: Some(tr!("Start").into()),
-            });
-            cx += 38.0;
-
-            // 2. Search button
-            let search_h = util_max_h.min(34.0);
-            let search_rect = rect_f(cx, mid_y - search_h * 0.5, 34.0, search_h);
-            let search_hit = rect_f(cx, hit_y_top, 38.0, hit_y_h);
-            if self.is_hovered(search_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, search_rect, 9.0);
-                }
-                self.hovered_tooltip =
-                    Some((tr!("Search (Alt+Space)").into(), search_rect.left + 17.0, mid_y, 0.0));
-            }
             let glyph_col = if is_liquid {
                 (1.0, 1.0, 1.0, 0.96)
             } else {
                 (0.94, 0.95, 0.97, 0.92)
             };
-            self.draw_search_glyph(search_rect.left + 17.0, mid_y, glyph_col);
-            self.hits.push(HitZone {
-                rect: search_hit,
-                visual_rect: search_rect,
-                action: DockAction::ToggleSpotlight,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("Search").into()),
-            });
-            cx += 38.0;
-
-            // Hairline divider
             let div_col = if is_liquid {
                 (1.0, 1.0, 1.0, 0.28)
             } else {
                 (1.0, 1.0, 1.0, 0.18)
             };
-            self.surface
-                .draw_line(cx + 4.0, y0 + 13.0, cx + 4.0, y0 + dock_h - 13.0, 1.0, div_col);
-            cx += 12.0;
 
-            self.apps_start_axis = cx;
+            // 1. Windows Start button
+            if core.show_start {
+                let start_h = util_max_h.min(36.0);
+                let start_rect = rect_f(cx, mid_y - start_h * 0.5, 36.0, start_h);
+                let start_hit = rect_f(cx - 4.0, hit_y_top, 42.0, hit_y_h);
+                if self.is_hovered(start_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, start_rect, 9.0);
+                    }
+                    self.hovered_tooltip =
+                        Some(("Start".into(), start_rect.left + 18.0, mid_y, 0.0));
+                }
+                self.draw_start_glyph(start_rect.left + 18.0, mid_y);
+                self.hits.push(HitZone {
+                    rect: start_hit,
+                    visual_rect: start_rect,
+                    action: DockAction::ToggleStartMenu,
+                    accent: (0.18, 0.62, 1.0),
+                    tooltip: Some("Start".into()),
+                });
+                cx += 38.0;
+            }
+
+            // 2. Search button
+            if core.show_search {
+                let search_h = util_max_h.min(34.0);
+                let search_rect = rect_f(cx, mid_y - search_h * 0.5, 34.0, search_h);
+                let search_hit = rect_f(cx, hit_y_top, 38.0, hit_y_h);
+                if self.is_hovered(search_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, search_rect, 9.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        "Search (Alt+Space)".into(),
+                        search_rect.left + 17.0,
+                        mid_y,
+                        0.0,
+                    ));
+                }
+                self.draw_search_glyph(search_rect.left + 17.0, mid_y, glyph_col);
+                self.hits.push(HitZone {
+                    rect: search_hit,
+                    visual_rect: search_rect,
+                    action: DockAction::ToggleSpotlight,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("Search".into()),
+                });
+                cx += 38.0;
+            }
+
+            // Hairline divider
+            if budget.dividers.show_left_divider {
+                self.surface
+                    .draw_line(cx + 4.0, y0 + 13.0, cx + 4.0, y0 + dock_h - 13.0, 1.0, div_col);
+                cx += 12.0;
+            }
+
+            self.apps_start_axis = Some(cx);
             self.pinned_slot_centers.clear();
             let active_drag: Option<(String, f32)> = self
                 .pointer
@@ -1956,14 +2759,18 @@ impl DockView {
                 let launch = self.launch_anims.get(&item.id);
                 let launch_scale = launch.map(|a| a.scale_factor()).unwrap_or(1.0);
                 let launch_lift = launch.map(|a| a.lift.value).unwrap_or(0.0);
-                let draw_size = icon_base * sc * launch_scale;
-                let lift = (sc - 1.0) * 20.0 + launch_lift;
-                let (lift_dx, lift_dy) = inward_lift_offset(pos, lift);
+                let geom = compute_app_icon_geometry(
+                    pos,
+                    self.dock_rect,
+                    cx,
+                    sw,
+                    mid_y,
+                    icon_base,
+                    sc,
+                    launch_scale,
+                    launch_lift,
+                );
                 let base_bias_y = if is_top { 1.0 } else { -1.0 };
-                let slot_cx = cx + sw * 0.5;
-                let slot_cy = mid_y + base_bias_y;
-                let ix = slot_cx - draw_size * 0.5 + lift_dx;
-                let iy = slot_cy - draw_size * 0.5 + lift_dy;
 
                 let hit = if is_top {
                     rect_f(cx, 0.0, sw, y0 + dock_h + 14.0)
@@ -1988,19 +2795,14 @@ impl DockView {
                         .stroke_rounded_rect(slot_r, 9.0, 1.0, (1.0, 1.0, 1.0, 0.18));
                 } else {
                     if self.is_hovered(hit) {
-                        let protrusion = if is_top {
-                            ((iy + draw_size) - self.dock_rect.bottom).max(0.0)
-                        } else {
-                            (self.dock_rect.top - iy).max(0.0)
-                        };
                         self.hovered_tooltip =
-                            Some((item.name.clone(), cx + sw * 0.5, mid_y, protrusion));
+                            Some((item.name.clone(), cx + sw * 0.5, mid_y, geom.tooltip_protrusion));
                     }
 
                     if let Some(anim) = launch {
                         self.draw_launch_fx(
-                            slot_cx,
-                            slot_cy,
+                            geom.slot_cx,
+                            geom.slot_cy,
                             pos,
                             icon_base,
                             anim,
@@ -2009,12 +2811,12 @@ impl DockView {
                     }
 
                     if let Some(bmp) = self.gpu_icons.get(&item.id) {
-                        self.surface
-                            .draw_bitmap(bmp, rect_f(ix, iy, draw_size, draw_size), 1.0);
+                        self.surface.draw_bitmap(bmp, geom.bitmap_rect, 1.0);
                     } else {
+                        let fb = geom.fallback_rect.right - geom.fallback_rect.left;
                         self.surface.fill_rounded_rect(
-                            rect_f(ix + 2.0, iy + 2.0, draw_size - 4.0, draw_size - 4.0),
-                            8.0,
+                            geom.fallback_rect,
+                            8.0f32.min(fb * 0.5),
                             (0.24, 0.26, 0.30, 0.9),
                         );
                     }
@@ -2032,9 +2834,11 @@ impl DockView {
                         } else {
                             y0 + dock_h - 5.5
                         };
+                        let max_dot_span = (sw - 2.0).max(2.0);
                         if item.hwnds.len() > 1 {
-                            let pw = if item.is_active { 6.5 } else { 4.2 };
-                            let gap = 2.6;
+                            let gap = 2.6f32.min(max_dot_span * 0.25);
+                            let pw = (if item.is_active { 6.5_f32 } else { 4.2_f32 })
+                                .min(((max_dot_span - gap) * 0.5).max(1.5));
                             let total = pw * 2.0 + gap;
                             let sx = cx + (sw - total) * 0.5;
                             self.surface.fill_rounded_rect(
@@ -2048,7 +2852,8 @@ impl DockView {
                                 (1.0, 1.0, 1.0, dot_a * 0.82),
                             );
                         } else {
-                            let dot_w = if item.is_active { 10.0 } else { 4.5 };
+                            let dot_w = (if item.is_active { 10.0_f32 } else { 4.5_f32 })
+                                .min(max_dot_span);
                             self.surface.fill_rounded_rect(
                                 rect_f(cx + (sw - dot_w) * 0.5, dot_y, dot_w, 3.2),
                                 1.6,
@@ -2056,9 +2861,11 @@ impl DockView {
                             );
                         }
                     }
+
+                    self.draw_app_badge(item, geom.bitmap_rect);
                 }
 
-                let drop_w = (icon_base + 8.0).min(sw - 2.0).max(26.0);
+                let drop_w = app_visual_slot_extent(sw, icon_base);
                 let drop_h = (dock_h - 6.0).max(32.0);
                 let app_visual_rect = rect_f(
                     cx + (sw - drop_w) * 0.5,
@@ -2081,33 +2888,42 @@ impl DockView {
                 cx += sw;
             }
 
-            cx += 8.0;
+            if budget.dividers.show_post_apps_gap {
+                cx += 8.0;
+            }
 
             // 4. Icon-only Control Center button
-            let audio_h = util_max_h.min(34.0);
-            let audio_rect = rect_f(cx - 1.0, mid_y - audio_h * 0.5, 34.0, audio_h);
-            let audio_hit = rect_f(cx - 2.0, hit_y_top, 38.0, hit_y_h);
-            let vol_pct = (audio.volume * 100.0).round() as i32;
-            if self.is_hovered(audio_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, audio_rect, 9.0);
+            if core.show_audio {
+                let audio_h = util_max_h.min(34.0);
+                let audio_rect = rect_f(cx - 1.0, mid_y - audio_h * 0.5, 34.0, audio_h);
+                let audio_hit = rect_f(cx - 2.0, hit_y_top, 38.0, hit_y_h);
+                let vol_pct = (audio.volume * 100.0).round() as i32;
+                if self.is_hovered(audio_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, audio_rect, 9.0);
+                    }
+                    let tip = if audio.muted {
+                        "Control Center · Muted".to_string()
+                    } else {
+                        format!("Control Center · {vol_pct}%")
+                    };
+                    self.hovered_tooltip = Some((tip, audio_rect.left + 17.0, mid_y, 0.0));
                 }
-                let tip = if audio.muted {
-                    tr!("Control Center · Muted").to_string()
-                } else {
-                    format!("{} · {vol_pct}%", tr!("Control Center"))
-                };
-                self.hovered_tooltip = Some((tip, audio_rect.left + 17.0, mid_y, 0.0));
+                self.draw_control_center_glyph(
+                    audio_rect.left + 17.0,
+                    mid_y,
+                    audio.muted,
+                    is_liquid,
+                );
+                self.hits.push(HitZone {
+                    rect: audio_hit,
+                    visual_rect: audio_rect,
+                    action: DockAction::ToggleAudioPopup,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("Control Center".into()),
+                });
+                cx += audio_w;
             }
-            self.draw_control_center_glyph(audio_rect.left + 17.0, mid_y, audio.muted, is_liquid);
-            self.hits.push(HitZone {
-                rect: audio_hit,
-                visual_rect: audio_rect,
-                action: DockAction::ToggleAudioPopup,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("Control Center").into()),
-            });
-            cx += audio_w;
 
             // 5. System Stats (CPU / RAM / GPU)
             if budget.show_stats {
@@ -2118,7 +2934,7 @@ impl DockView {
                         self.draw_hover_pill(cfg, stats_rect, 9.0);
                     }
                     self.hovered_tooltip = Some((
-                        tr!("System Monitor").into(),
+                        "System Monitor".into(),
                         (stats_rect.left + stats_rect.right) * 0.5,
                         mid_y,
                         0.0,
@@ -2157,7 +2973,7 @@ impl DockView {
                     visual_rect: stats_rect,
                     action: DockAction::ToggleStatsPopup,
                     accent: (0.84, 0.90, 1.0),
-                    tooltip: Some(tr!("System Monitor").into()),
+                    tooltip: Some("System Monitor".into()),
                 });
                 cx += 2.0;
             }
@@ -2180,12 +2996,12 @@ impl DockView {
                 let title = if media.has_session && !media.title.trim().is_empty() {
                     media.title.as_str()
                 } else {
-                    tr!("Not Playing")
+                    "Not Playing"
                 };
                 let artist = if media.has_session && !media.artist.trim().is_empty() {
                     media.artist.as_str()
                 } else {
-                    tr!("Media")
+                    "Media"
                 };
                 let media_tip = if media.has_session && !media.title.trim().is_empty() {
                     if media.artist.trim().is_empty() {
@@ -2194,7 +3010,7 @@ impl DockView {
                         format!("{} — {}", media.title, media.artist)
                     }
                 } else {
-                    tr!("Open Media").to_string()
+                    "Open Media".to_string()
                 };
                 if self.is_hovered(info_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -2269,19 +3085,19 @@ impl DockView {
                         0usize,
                         MediaTransportGlyph::Previous,
                         DockAction::MediaPrevious,
-                        tr!("Previous Track"),
+                        "Previous Track",
                     ),
                     (
                         1usize,
                         MediaTransportGlyph::PlayPause,
                         DockAction::MediaTogglePlayPause,
-                        if media.is_playing { tr!("Pause") } else { tr!("Play") },
+                        if media.is_playing { "Pause" } else { "Play" },
                     ),
                     (
                         2usize,
                         MediaTransportGlyph::Next,
                         DockAction::MediaNext,
-                        tr!("Next Track"),
+                        "Next Track",
                     ),
                 ];
                 let btn_col = if is_liquid {
@@ -2354,9 +3170,9 @@ impl DockView {
                     0.09,
                 );
                 let w_tip = if loaded {
-                    format!("{} · {}° · {}", weather.city, weather.temp_c, weather.condition)
+                    format_dock_weather_tooltip(weather, cfg.weather_use_fahrenheit)
                 } else {
-                    tr!("Weather").to_string()
+                    "Weather".to_string()
                 };
                 if self.is_hovered(w_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -2374,12 +3190,16 @@ impl DockView {
                 }
 
                 let temp_str = if loaded {
-                    format!("{}°", weather.temp_c)
+                    format_temp(weather.temp_c, cfg.weather_use_fahrenheit)
                 } else {
                     "--°".to_string()
                 };
                 let hilo_str = if loaded {
-                    format!("{}°/{}°", weather.high_c, weather.low_c)
+                    format_dock_weather_hilo(
+                        weather.high_c,
+                        weather.low_c,
+                        cfg.weather_use_fahrenheit,
+                    )
                 } else {
                     "--/--".to_string()
                 };
@@ -2423,6 +3243,70 @@ impl DockView {
                 cx += HORIZ_WEATHER_WIDGET_SLOT;
             }
 
+            // 5b2. Inline Stock Widget Pill (first watchlist stock)
+            if budget.show_stock {
+                let pill_h = (dock_h - 10.0).max(30.0);
+                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_STOCK_WIDGET_W, pill_h);
+                let hit = rect_f(cx, hit_y_top, HORIZ_STOCK_WIDGET_W, hit_y_h);
+                let pct_rgb = if widgets.stock_name.is_empty() {
+                    (0.62, 0.66, 0.72)
+                } else if widgets.stock_up {
+                    (0.94, 0.32, 0.30)
+                } else {
+                    (0.20, 0.78, 0.42)
+                };
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    10.0,
+                    Some(pct_rgb),
+                    if widgets.stock_name.is_empty() { 0.02 } else { 0.08 },
+                );
+                let tip = if widgets.stock_tooltip.trim().is_empty() {
+                    "Stocks · Empty".to_string()
+                } else {
+                    "Stocks · Click to open watchlist".to_string()
+                        + " · "
+                        + widgets.stock_tooltip
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 10.0);
+                    }
+                    self.hovered_tooltip =
+                        Some((tip.clone(), rect.left + HORIZ_STOCK_WIDGET_W * 0.5, mid_y, 0.0));
+                }
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.stock_name,
+                    &self.fmt_stock_name,
+                    rect_f(rect.left + 8.0, rect.top + 2.0, HORIZ_STOCK_WIDGET_W - 16.0, 12.0),
+                    (0.86, 0.90, 0.96, 0.92),
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.stock_price,
+                    &self.fmt_widget_val,
+                    rect_f(rect.left + 8.0, rect.top + 14.0, 44.0, 14.0),
+                    (0.98, 0.99, 1.0, 0.98),
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.stock_pct,
+                    &self.fmt_stock_pct,
+                    rect_f(rect.left + 52.0, rect.top + 14.0, HORIZ_STOCK_WIDGET_W - 60.0, 14.0),
+                    (pct_rgb.0, pct_rgb.1, pct_rgb.2, 0.98),
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenStockWidget,
+                    accent: pct_rgb,
+                    tooltip: Some(tip),
+                });
+                cx += HORIZ_STOCK_WIDGET_SLOT;
+            }
+
             // 5c. Inline AI Subs / Quota Widget Pill
             if budget.show_ai {
                 let pill_h = (dock_h - 10.0).max(30.0);
@@ -2433,7 +3317,7 @@ impl DockView {
                 let ai_tint = pct_opt.map(|_| (ring_col.0, ring_col.1, ring_col.2));
                 self.draw_inline_sub_pill_tinted(cfg, rect, 10.0, ai_tint, 0.08);
                 let tip = if widgets.ai_tooltip.trim().is_empty() {
-                    tr!("AI Quota").to_string()
+                    "AI Quota".to_string()
                 } else {
                     widgets.ai_tooltip.to_string()
                 };
@@ -2542,9 +3426,9 @@ impl DockView {
                 let info_rect = rect_f(rect.left, rect.top, info_w, pill_h);
                 let info_hit = rect_f(rect.left, hit_y_top, info_w, hit_y_h);
                 let timer_tip = if widgets.timer_running {
-                    tr!("Focus Timer · {} (Running)").replace("{}", widgets.timer_text)
+                    format!("Focus Timer · {} (Running)", widgets.timer_text)
                 } else {
-                    tr!("Focus Timer · {}").replace("{}", widgets.timer_text)
+                    format!("Focus Timer · {}", widgets.timer_text)
                 };
                 if self.is_hovered(info_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -2597,9 +3481,9 @@ impl DockView {
                 let bhit = rect_f(bx, hit_y_top, 20.0, hit_y_h);
                 let bcx = bx + 9.0;
                 let toggle_tip = if widgets.timer_running {
-                    tr!("Pause Timer")
+                    "Pause Timer"
                 } else {
-                    tr!("Start Timer")
+                    "Start Timer"
                 };
                 let btn_hovered = self.is_hovered(bhit);
                 self.surface.fill_ellipse(
@@ -2648,11 +3532,9 @@ impl DockView {
                     if widgets.shelf_count > 0 { 0.08 } else { 0.0 },
                 );
                 let tip = if widgets.shelf_preview.trim().is_empty() {
-                    tr!("Quick Shelf ({} items)").replace("{}", &widgets.shelf_count.to_string())
+                    format!("Quick Shelf ({} items)", widgets.shelf_count)
                 } else {
-                    tr!("Shelf ({}) · {}")
-                        .replacen("{}", &widgets.shelf_count.to_string(), 1)
-                        .replacen("{}", widgets.shelf_preview, 1)
+                    format!("Shelf ({}) · {}", widgets.shelf_count, widgets.shelf_preview)
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -2684,7 +3566,7 @@ impl DockView {
                 } else {
                     self.surface.draw_text_themed(
                         cfg,
-                        tr!("Shelf"),
+                        "Shelf",
                         &self.fmt_widget_val,
                         rect_f(rect.left + 25.0, rect.top, HORIZ_SHELF_WIDGET_W - 29.0, pill_h),
                         (0.88, 0.93, 1.0, 0.90),
@@ -2698,70 +3580,6 @@ impl DockView {
                     tooltip: Some(tip),
                 });
                 cx += HORIZ_SHELF_WIDGET_SLOT;
-            }
-
-            // 5e2. Inline Stock Widget Pill (first watchlist stock)
-            if budget.show_stock {
-                let pill_h = (dock_h - 10.0).max(30.0);
-                let rect = rect_f(cx, mid_y - pill_h * 0.5, HORIZ_STOCK_WIDGET_W, pill_h);
-                let hit = rect_f(cx, hit_y_top, HORIZ_STOCK_WIDGET_W, hit_y_h);
-                let pct_rgb = if widgets.stock_name.is_empty() {
-                    (0.62, 0.66, 0.72)
-                } else if widgets.stock_up {
-                    (0.94, 0.32, 0.30)
-                } else {
-                    (0.20, 0.78, 0.42)
-                };
-                self.draw_inline_sub_pill_tinted(
-                    cfg,
-                    rect,
-                    10.0,
-                    Some(pct_rgb),
-                    if widgets.stock_name.is_empty() { 0.02 } else { 0.08 },
-                );
-                let tip = if widgets.stock_tooltip.trim().is_empty() {
-                    tr!("Stocks · Empty").to_string()
-                } else {
-                    tr!("Stocks · Click to open watchlist").to_string()
-                        + " · "
-                        + widgets.stock_tooltip
-                };
-                if self.is_hovered(hit) {
-                    if !cfg.liquid_lens_enabled {
-                        self.draw_hover_pill(cfg, rect, 10.0);
-                    }
-                    self.hovered_tooltip =
-                        Some((tip.clone(), rect.left + HORIZ_STOCK_WIDGET_W * 0.5, mid_y, 0.0));
-                }
-                self.surface.draw_text_themed(
-                    cfg,
-                    widgets.stock_name,
-                    &self.fmt_stock_name,
-                    rect_f(rect.left + 8.0, rect.top + 2.0, HORIZ_STOCK_WIDGET_W - 16.0, 12.0),
-                    (0.86, 0.90, 0.96, 0.92),
-                );
-                self.surface.draw_text_themed(
-                    cfg,
-                    widgets.stock_price,
-                    &self.fmt_widget_val,
-                    rect_f(rect.left + 8.0, rect.top + 14.0, 44.0, 14.0),
-                    (0.98, 0.99, 1.0, 0.98),
-                );
-                self.surface.draw_text_themed(
-                    cfg,
-                    widgets.stock_pct,
-                    &self.fmt_stock_pct,
-                    rect_f(rect.left + 52.0, rect.top + 14.0, HORIZ_STOCK_WIDGET_W - 60.0, 14.0),
-                    (pct_rgb.0, pct_rgb.1, pct_rgb.2, 0.98),
-                );
-                self.hits.push(HitZone {
-                    rect: hit,
-                    visual_rect: rect,
-                    action: DockAction::OpenStockWidget,
-                    accent: pct_rgb,
-                    tooltip: Some(tip),
-                });
-                cx += HORIZ_STOCK_WIDGET_SLOT;
             }
 
             // 5f. Inline Keep Awake Widget Pill
@@ -2782,12 +3600,11 @@ impl DockView {
                     self.surface
                         .stroke_rounded_rect(rect, 10.0, 1.0, (0.98, 0.74, 0.30, 0.44));
                 }
-                let label = widgets.awake_badge.unwrap_or(tr!("Off"));
+                let label = widgets.awake_badge.unwrap_or("Off");
                 let tip = if let Some(b) = widgets.awake_badge {
-                    tr!("Keep Awake · {b} (Click to cycle)")
-                        .replacen("{b}", b, 1)
+                    format!("Keep Awake · {b} (Click to cycle)")
                 } else {
-                    tr!("Keep Awake · Off (Click to enable)").to_string()
+                    "Keep Awake · Off (Click to enable)".to_string()
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -2848,13 +3665,13 @@ impl DockView {
                     0.07,
                 );
                 let tip = if !widgets.battery_has_battery {
-                    tr!("AC Power").to_string()
+                    "AC Power".to_string()
                 } else if widgets.battery_charging {
-                    tr!("Battery {}% (Charging)").replace("{}", &widgets.battery_pct.to_string())
+                    format!("Battery {}% (Charging)", widgets.battery_pct)
                 } else if widgets.battery_ac_online {
-                    tr!("Battery {}% (Plugged in)").replace("{}", &widgets.battery_pct.to_string())
+                    format!("Battery {}% (Plugged in)", widgets.battery_pct)
                 } else {
-                    tr!("Battery {}%").replace("{}", &widgets.battery_pct.to_string())
+                    format!("Battery {}%", widgets.battery_pct)
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -2884,7 +3701,7 @@ impl DockView {
                 let bat_txt = if widgets.battery_has_battery {
                     format!("{}%", widgets.battery_pct)
                 } else {
-                    tr!("AC").to_string()
+                    "AC".to_string()
                 };
                 self.surface.draw_text_themed(
                     cfg,
@@ -2914,19 +3731,19 @@ impl DockView {
                         0usize,
                         QuickToolGlyph::ColorPicker,
                         DockAction::StartColorPicker,
-                        tr!("Color Picker (Ctrl+Alt+P)"),
+                        "Color Picker (Ctrl+Alt+P)",
                     ),
                     (
                         1usize,
                         QuickToolGlyph::RegionSnip,
                         DockAction::StartRegionSnip,
-                        tr!("Screen Snip (Ctrl+Alt+S)"),
+                        "Screen Snip (Ctrl+Alt+S)",
                     ),
                     (
                         2usize,
                         QuickToolGlyph::TextExtract,
                         DockAction::StartTextExtract,
-                        tr!("Text OCR (Ctrl+Alt+O)"),
+                        "Text OCR (Ctrl+Alt+O)",
                     ),
                 ];
                 let start_bx = rect.left + 5.0;
@@ -3005,75 +3822,82 @@ impl DockView {
             }
 
             // 6. Compact Clock
-            let clock_rect = rect_f(cx, y0 + 5.0, clock_w - 4.0, dock_h - 10.0);
-            let clock_hit = rect_f(cx, hit_y_top, clock_w - 4.0, hit_y_h);
-            if self.is_hovered(clock_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, clock_rect, 9.0);
+            if core.show_clock {
+                let clock_rect = rect_f(cx, y0 + 5.0, clock_w - 4.0, dock_h - 10.0);
+                let clock_hit = rect_f(cx, hit_y_top, clock_w - 4.0, hit_y_h);
+                if self.is_hovered(clock_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, clock_rect, 9.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        "Clock & Calendar".into(),
+                        clock_rect.left + (clock_w - 4.0) * 0.5,
+                        mid_y,
+                        0.0,
+                    ));
                 }
-                self.hovered_tooltip = Some((
-                    tr!("Clock & Calendar").into(),
-                    clock_rect.left + (clock_w - 4.0) * 0.5,
-                    mid_y,
-                    0.0,
-                ));
-            }
-            let cl_cx = cx + 12.0;
-            let cl_col = if is_liquid {
-                (1.0, 1.0, 1.0, 0.96)
-            } else {
-                (0.88, 0.91, 0.96, 0.90)
-            };
-            self.surface
-                .stroke_ellipse(cl_cx, mid_y, 5.8, 5.8, 1.35, cl_col);
-            self.surface
-                .draw_line(cl_cx, mid_y, cl_cx, mid_y - 3.3, 1.3, cl_col);
-            self.surface
-                .draw_line(cl_cx, mid_y, cl_cx + 2.6, mid_y + 1.4, 1.3, cl_col);
-            self.surface.draw_text_themed(
-                cfg,
-                &stats.clock_text,
-                &self.fmt_clock,
-                rect_f(cx + 21.0, y0, clock_w - 25.0, dock_h),
-                if is_liquid {
-                    (1.0, 1.0, 1.0, 1.0)
+                let cl_cx = cx + 12.0;
+                let cl_col = if is_liquid {
+                    (1.0, 1.0, 1.0, 0.96)
                 } else {
-                    (0.97, 0.97, 0.99, 0.98)
-                },
-            );
-            self.hits.push(HitZone {
-                rect: clock_hit,
-                visual_rect: clock_rect,
-                action: DockAction::ToggleClockPopup,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("Clock & Calendar").into()),
-            });
-            cx += clock_w;
+                    (0.88, 0.91, 0.96, 0.90)
+                };
+                self.surface
+                    .stroke_ellipse(cl_cx, mid_y, 5.8, 5.8, 1.35, cl_col);
+                self.surface
+                    .draw_line(cl_cx, mid_y, cl_cx, mid_y - 3.3, 1.3, cl_col);
+                self.surface
+                    .draw_line(cl_cx, mid_y, cl_cx + 2.6, mid_y + 1.4, 1.3, cl_col);
+                self.surface.draw_text_themed(
+                    cfg,
+                    &stats.clock_text,
+                    &self.fmt_clock,
+                    rect_f(cx + 21.0, y0, clock_w - 25.0, dock_h),
+                    if is_liquid {
+                        (1.0, 1.0, 1.0, 1.0)
+                    } else {
+                        (0.97, 0.97, 0.99, 0.98)
+                    },
+                );
+                self.hits.push(HitZone {
+                    rect: clock_hit,
+                    visual_rect: clock_rect,
+                    action: DockAction::ToggleClockPopup,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("Clock & Calendar".into()),
+                });
+                cx += clock_w;
+            }
 
             // Divider
-            self.surface
-                .draw_line(cx + 2.0, y0 + 13.0, cx + 2.0, y0 + dock_h - 13.0, 1.0, div_col);
-            cx += 10.0;
+            if budget.dividers.show_right_divider {
+                self.surface
+                    .draw_line(cx + 2.0, y0 + 13.0, cx + 2.0, y0 + dock_h - 13.0, 1.0, div_col);
+                cx += 10.0;
+            }
 
             // 7. System Tray chevron (^ on Bottom, v on Top)
-            let tray_h = util_max_h.min(30.0);
-            let tray_rect = rect_f(cx, mid_y - tray_h * 0.5, 30.0, tray_h);
-            let tray_hit = rect_f(cx, hit_y_top, 31.0, hit_y_h);
-            if self.is_hovered(tray_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, tray_rect, 8.0);
+            if core.show_tray {
+                let tray_h = util_max_h.min(30.0);
+                let tray_rect = rect_f(cx, mid_y - tray_h * 0.5, 30.0, tray_h);
+                let tray_hit = rect_f(cx, hit_y_top, 31.0, hit_y_h);
+                if self.is_hovered(tray_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, tray_rect, 8.0);
+                    }
+                    self.hovered_tooltip =
+                        Some(("System Tray".into(), tray_rect.left + 15.0, mid_y, 0.0));
                 }
-                self.hovered_tooltip = Some((tr!("System Tray").into(), tray_rect.left + 15.0, mid_y, 0.0));
+                self.draw_tray_chevron(tray_rect.left + 15.0, mid_y, pos, glyph_col);
+                self.hits.push(HitZone {
+                    rect: tray_hit,
+                    visual_rect: tray_rect,
+                    action: DockAction::ToggleTrayPopup,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("System Tray".into()),
+                });
+                cx += 32.0;
             }
-            self.draw_tray_chevron(tray_rect.left + 15.0, mid_y, pos, glyph_col);
-            self.hits.push(HitZone {
-                rect: tray_hit,
-                visual_rect: tray_rect,
-                action: DockAction::ToggleTrayPopup,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("System Tray").into()),
-            });
-            cx += 32.0;
 
             // 7a. 1-click App Update button (visible only when an update is available and fits)
             if show_update_btn {
@@ -3081,7 +3905,7 @@ impl DockView {
                     let upd_rect = rect_f(cx + 2.0, mid_y - 13.0, 26.0, 26.0);
                     let upd_hit = rect_f(cx, hit_y_top, 31.0, hit_y_h);
                     let hovered = self.is_hovered(upd_hit);
-                    let tip = tr!("Update {tag} ready").replace("{tag}", &tag);
+                    let tip = format!("Update {tag} ready");
                     if hovered {
                         self.hovered_tooltip = Some((tip.clone(), cx + 15.0, mid_y, 0.0));
                     }
@@ -3099,7 +3923,7 @@ impl DockView {
 
             // 7b. Pinned Folder Stacks (stationary utility icons right before Recycle Bin)
             if !cfg.dock_stacks.is_empty() {
-                cx += STACK_STRIP_GAP;
+                cx += budget.stack_gap;
                 let stack_zones = build_stack_hit_zones(
                     &cfg.dock_stacks,
                     false,
@@ -3108,9 +3932,9 @@ impl DockView {
                     util_max_h,
                     hit_y_top,
                     hit_y_h,
-                    HORIZ_STACK_SLOT,
+                    budget.stack_slot,
                 );
-                let stack_sz = (dock_h - 14.0).clamp(22.0, 29.0);
+                let stack_sz = budget.stack_icon_base;
                 for (stack_idx, zone) in stack_zones.into_iter().enumerate() {
                     let hovered = self.is_hovered(zone.rect);
                     let scx = (zone.visual_rect.left + zone.visual_rect.right) * 0.5;
@@ -3135,35 +3959,37 @@ impl DockView {
                         );
                     }
                     self.hits.push(zone);
-                    cx += HORIZ_STACK_SLOT;
+                    cx += budget.stack_slot;
                 }
             }
 
             // 8. Recycle Bin (stationary utility icon)
-            let bin_h = util_max_h.min(34.0);
-            let bin_rect = rect_f(cx, mid_y - bin_h * 0.5, 34.0, bin_h);
-            let bin_hit = rect_f(cx, hit_y_top, 38.0, hit_y_h);
-            let bin_cx = bin_rect.left + 17.0;
-            if self.is_hovered(bin_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, bin_rect, 8.0);
+            if core.show_recycle_bin {
+                let bin_h = util_max_h.min(34.0);
+                let bin_rect = rect_f(cx, mid_y - bin_h * 0.5, 34.0, bin_h);
+                let bin_hit = rect_f(cx, hit_y_top, 38.0, hit_y_h);
+                let bin_cx = bin_rect.left + 17.0;
+                if self.is_hovered(bin_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, bin_rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some(("Recycle Bin".into(), bin_cx, mid_y, 0.0));
                 }
-                self.hovered_tooltip = Some((tr!("Recycle Bin").into(), bin_cx, mid_y, 0.0));
+                if let Some(bmp) = &self.recycle_bmp {
+                    self.surface.draw_bitmap(
+                        bmp,
+                        rect_f(bin_cx - 14.0, mid_y - 14.0, 28.0, 28.0),
+                        1.0,
+                    );
+                }
+                self.hits.push(HitZone {
+                    rect: bin_hit,
+                    visual_rect: bin_rect,
+                    action: DockAction::OpenRecycleBin,
+                    accent: self.recycle_accent,
+                    tooltip: Some("Recycle Bin".into()),
+                });
             }
-            if let Some(bmp) = &self.recycle_bmp {
-                self.surface.draw_bitmap(
-                    bmp,
-                    rect_f(bin_cx - 14.0, mid_y - 14.0, 28.0, 28.0),
-                    1.0,
-                );
-            }
-            self.hits.push(HitZone {
-                rect: bin_hit,
-                visual_rect: bin_rect,
-                action: DockAction::OpenRecycleBin,
-                accent: self.recycle_accent,
-                tooltip: Some(tr!("Recycle Bin").into()),
-            });
 
             // Dragged pinned icon rendered on top (lifted inward at 1.16x)
             if let Some((ref drag_id, drag_x)) = active_drag {
@@ -3200,17 +4026,16 @@ impl DockView {
         let audio_h = 36.0f32;
         let stats_h = VERT_STATS_H; // compact stacked CPU / RAM / GPU
         let clock_h = 36.0f32; // compact 2-line Clock
-        let max_dock_h = (self.host_height - 16.0).max(compute_vertical_fixed_non_item_h_with_options(
-            cfg.dock_stats_enabled,
-            DockWidgetFlags::default(),
-        ));
-        let budget = compute_vertical_dock_budget_with_widgets(
+        let core = DockCoreElements::from_cfg(cfg);
+        let max_dock_h = (self.host_height - 16.0).max(0.0);
+        let budget = compute_vertical_dock_budget_with_core(
             items.len(),
             cfg.dock_stacks.len(),
             max_dock_h,
             dock_w,
             cfg.dock_stats_enabled,
             DockWidgetFlags::from_cfg(cfg, self.update_tag.is_some()),
+            core,
         );
         let fixed_non_item_h = budget.fixed_non_item_h;
         let base_slot = budget.app_slot;
@@ -3219,28 +4044,16 @@ impl DockView {
         let avail_apps_h = budget.avail_apps_h;
         let fixed_h = fixed_non_item_h + budget.stacks_total_h;
         self.current_base_slot = base_slot;
+        self.last_vertical = true;
 
         // Calculate live slot heights with auto-clamped magnification so nothing clips top/bottom
-        let mut slot_heights: Vec<f32> = Vec::with_capacity(items.len());
-        let mut apps_total_h = 0.0f32;
-        let mut extra_h = 0.0f32;
-        for i in 0..items.len() {
-            let sc = self.icon_springs.get(i).map(|s| s.value).unwrap_or(1.0);
-            let grow = (sc - 1.0) * mag_gain;
-            extra_h += grow;
-            slot_heights.push(base_slot + grow);
-            apps_total_h += base_slot + grow;
-        }
-        if apps_total_h > avail_apps_h && extra_h > 0.5 {
-            let rest_h = items.len() as f32 * base_slot;
-            let allowed_extra = (avail_apps_h - rest_h).max(0.0);
-            let scale = (allowed_extra / extra_h).clamp(0.0, 1.0);
-            apps_total_h = 0.0;
-            for h in &mut slot_heights {
-                *h = base_slot + (*h - base_slot) * scale;
-                apps_total_h += *h;
-            }
-        }
+        let (slot_heights, apps_total_h) = compute_active_app_slots(
+            items.len(),
+            base_slot,
+            mag_gain,
+            avail_apps_h,
+            &self.icon_springs,
+        );
 
         let total_h = fixed_h + apps_total_h;
         self.dock_rect = compute_dock_capsule_rect(
@@ -3252,6 +4065,19 @@ impl DockView {
             cfg.dock_bottom_gap,
             self.hide_spring.value,
         );
+        let rest_dock_rect = compute_dock_capsule_rect(
+            pos,
+            self.host_width,
+            self.host_height,
+            fixed_h + items.len() as f32 * base_slot,
+            dock_w,
+            cfg.dock_bottom_gap,
+            self.hide_spring.value,
+        );
+        let leading_offset = compute_app_strip_leading_offset(true, core, budget.dividers);
+        self.apps_start_axis = Some(self.dock_rect.top + leading_offset);
+        self.rest_apps_start_axis = Some(rest_dock_rect.top + leading_offset);
+        self.apps_end_axis = Some(self.dock_rect.top + leading_offset + apps_total_h);
         let x0 = self.dock_rect.left;
         let y0 = self.dock_rect.top;
 
@@ -3276,63 +4102,75 @@ impl DockView {
                 self.host_width - x0
             };
 
-            // 1. Windows Start button
-            let start_w = util_max_w.min(34.0);
-            let start_rect = rect_f(mid_x - start_w * 0.5, cy, start_w, 32.0);
-            let start_hit = rect_f(hit_x_left, cy - 2.0, hit_x_w, 34.0);
-            if self.is_hovered(start_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, start_rect, 9.0);
-                }
-                self.hovered_tooltip = Some((tr!("Start").into(), mid_x, start_rect.top + 16.0, 0.0));
-            }
-            self.draw_start_glyph(mid_x, start_rect.top + 16.0);
-            self.hits.push(HitZone {
-                rect: start_hit,
-                visual_rect: start_rect,
-                action: DockAction::ToggleStartMenu,
-                accent: (0.18, 0.62, 1.0),
-                tooltip: Some(tr!("Start").into()),
-            });
-            cy += 34.0;
-
-            // 2. Search button
-            let search_w = util_max_w.min(34.0);
-            let search_rect = rect_f(mid_x - search_w * 0.5, cy, search_w, 32.0);
-            let search_hit = rect_f(hit_x_left, cy, hit_x_w, 34.0);
-            if self.is_hovered(search_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, search_rect, 9.0);
-                }
-                self.hovered_tooltip =
-                    Some((tr!("Search (Alt+Space)").into(), mid_x, search_rect.top + 16.0, 0.0));
-            }
             let glyph_col = if is_liquid {
                 (1.0, 1.0, 1.0, 0.96)
             } else {
                 (0.94, 0.95, 0.97, 0.92)
             };
-            self.draw_search_glyph(mid_x, search_rect.top + 16.0, glyph_col);
-            self.hits.push(HitZone {
-                rect: search_hit,
-                visual_rect: search_rect,
-                action: DockAction::ToggleSpotlight,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("Search").into()),
-            });
-            cy += 34.0;
-
-            // Horizontal hairline divider
             let div_col = if is_liquid {
                 (1.0, 1.0, 1.0, 0.28)
             } else {
                 (1.0, 1.0, 1.0, 0.18)
             };
-            self.surface
-                .draw_line(x0 + 11.0, cy + 4.0, x0 + dock_w - 11.0, cy + 4.0, 1.0, div_col);
-            cy += 10.0;
 
-            self.apps_start_axis = cy;
+            // 1. Windows Start button
+            if core.show_start {
+                let start_w = util_max_w.min(34.0);
+                let start_rect = rect_f(mid_x - start_w * 0.5, cy, start_w, 32.0);
+                let start_hit = rect_f(hit_x_left, cy - 2.0, hit_x_w, 34.0);
+                if self.is_hovered(start_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, start_rect, 9.0);
+                    }
+                    self.hovered_tooltip =
+                        Some(("Start".into(), mid_x, start_rect.top + 16.0, 0.0));
+                }
+                self.draw_start_glyph(mid_x, start_rect.top + 16.0);
+                self.hits.push(HitZone {
+                    rect: start_hit,
+                    visual_rect: start_rect,
+                    action: DockAction::ToggleStartMenu,
+                    accent: (0.18, 0.62, 1.0),
+                    tooltip: Some("Start".into()),
+                });
+                cy += 34.0;
+            }
+
+            // 2. Search button
+            if core.show_search {
+                let search_w = util_max_w.min(34.0);
+                let search_rect = rect_f(mid_x - search_w * 0.5, cy, search_w, 32.0);
+                let search_hit = rect_f(hit_x_left, cy, hit_x_w, 34.0);
+                if self.is_hovered(search_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, search_rect, 9.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        "Search (Alt+Space)".into(),
+                        mid_x,
+                        search_rect.top + 16.0,
+                        0.0,
+                    ));
+                }
+                self.draw_search_glyph(mid_x, search_rect.top + 16.0, glyph_col);
+                self.hits.push(HitZone {
+                    rect: search_hit,
+                    visual_rect: search_rect,
+                    action: DockAction::ToggleSpotlight,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("Search".into()),
+                });
+                cy += 34.0;
+            }
+
+            // Horizontal hairline divider
+            if budget.dividers.show_left_divider {
+                self.surface
+                    .draw_line(x0 + 11.0, cy + 4.0, x0 + dock_w - 11.0, cy + 4.0, 1.0, div_col);
+                cy += 10.0;
+            }
+
+            self.apps_start_axis = Some(cy);
             self.pinned_slot_centers.clear();
             let active_drag: Option<(String, f32)> = self
                 .pointer
@@ -3351,14 +4189,18 @@ impl DockView {
                 let launch = self.launch_anims.get(&item.id);
                 let launch_scale = launch.map(|a| a.scale_factor()).unwrap_or(1.0);
                 let launch_lift = launch.map(|a| a.lift.value).unwrap_or(0.0);
-                let draw_size = icon_base * sc * launch_scale;
-                let lift = (sc - 1.0) * 18.0 + launch_lift;
-                let (lift_dx, lift_dy) = inward_lift_offset(pos, lift);
+                let geom = compute_app_icon_geometry(
+                    pos,
+                    self.dock_rect,
+                    cy,
+                    sh,
+                    mid_x,
+                    icon_base,
+                    sc,
+                    launch_scale,
+                    launch_lift,
+                );
                 let base_bias_x = if is_left { 1.0 } else { -1.0 };
-                let slot_cx = mid_x + base_bias_x;
-                let slot_cy = cy + sh * 0.5;
-                let ix = slot_cx - draw_size * 0.5 + lift_dx;
-                let iy = slot_cy - draw_size * 0.5 + lift_dy;
 
                 let hit = if is_left {
                     rect_f(0.0, cy, x0 + dock_w + 14.0, sh)
@@ -3383,19 +4225,14 @@ impl DockView {
                         .stroke_rounded_rect(slot_r, 9.0, 1.0, (1.0, 1.0, 1.0, 0.18));
                 } else {
                     if self.is_hovered(hit) {
-                        let protrusion = if is_left {
-                            ((ix + draw_size) - self.dock_rect.right).max(0.0)
-                        } else {
-                            (self.dock_rect.left - ix).max(0.0)
-                        };
                         self.hovered_tooltip =
-                            Some((item.name.clone(), mid_x, cy + sh * 0.5, protrusion));
+                            Some((item.name.clone(), mid_x, cy + sh * 0.5, geom.tooltip_protrusion));
                     }
 
                     if let Some(anim) = launch {
                         self.draw_launch_fx(
-                            slot_cx,
-                            slot_cy,
+                            geom.slot_cx,
+                            geom.slot_cy,
                             pos,
                             icon_base,
                             anim,
@@ -3404,12 +4241,12 @@ impl DockView {
                     }
 
                     if let Some(bmp) = self.gpu_icons.get(&item.id) {
-                        self.surface
-                            .draw_bitmap(bmp, rect_f(ix, iy, draw_size, draw_size), 1.0);
+                        self.surface.draw_bitmap(bmp, geom.bitmap_rect, 1.0);
                     } else {
+                        let fb = geom.fallback_rect.right - geom.fallback_rect.left;
                         self.surface.fill_rounded_rect(
-                            rect_f(ix + 2.0, iy + 2.0, draw_size - 4.0, draw_size - 4.0),
-                            8.0,
+                            geom.fallback_rect,
+                            8.0f32.min(fb * 0.5),
                             (0.24, 0.26, 0.30, 0.9),
                         );
                     }
@@ -3428,9 +4265,11 @@ impl DockView {
                         } else {
                             x0 + dock_w - 5.5
                         };
+                        let max_dot_span = (sh - 2.0).max(2.0);
                         if item.hwnds.len() > 1 {
-                            let ph = if item.is_active { 6.5 } else { 4.2 };
-                            let gap = 2.6;
+                            let gap = 2.6f32.min(max_dot_span * 0.25);
+                            let ph = (if item.is_active { 6.5_f32 } else { 4.2_f32 })
+                                .min(((max_dot_span - gap) * 0.5).max(1.5));
                             let total = ph * 2.0 + gap;
                             let sy = cy + (sh - total) * 0.5;
                             self.surface.fill_rounded_rect(
@@ -3444,7 +4283,8 @@ impl DockView {
                                 (1.0, 1.0, 1.0, dot_a * 0.82),
                             );
                         } else {
-                            let dot_h = if item.is_active { 10.0 } else { 4.5 };
+                            let dot_h = (if item.is_active { 10.0_f32 } else { 4.5_f32 })
+                                .min(max_dot_span);
                             self.surface.fill_rounded_rect(
                                 rect_f(dot_x, cy + (sh - dot_h) * 0.5, 3.2, dot_h),
                                 1.6,
@@ -3452,10 +4292,12 @@ impl DockView {
                             );
                         }
                     }
+
+                    self.draw_app_badge(item, geom.bitmap_rect);
                 }
 
                 let drop_w = (dock_w - 6.0).max(30.0);
-                let drop_h = (icon_base + 8.0).min(sh - 2.0).max(26.0);
+                let drop_h = app_visual_slot_extent(sh, icon_base);
                 let app_visual_rect = rect_f(
                     mid_x - drop_w * 0.5,
                     cy + (sh - drop_h) * 0.5,
@@ -3477,36 +4319,45 @@ impl DockView {
                 cy += sh;
             }
 
-            cy += 6.0;
+            if budget.dividers.show_post_apps_gap {
+                cy += 6.0;
+            }
 
             // 4. Control Center button
-            let audio_w = util_max_w.min(34.0);
-            let audio_rect = rect_f(mid_x - audio_w * 0.5, cy + 1.0, audio_w, 34.0);
-            let audio_hit = rect_f(hit_x_left, cy, hit_x_w, audio_h);
-            let vol_pct = (audio.volume * 100.0).round() as i32;
-            if self.is_hovered(audio_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, audio_rect, 9.0);
+            if core.show_audio {
+                let audio_w = util_max_w.min(34.0);
+                let audio_rect = rect_f(mid_x - audio_w * 0.5, cy + 1.0, audio_w, 34.0);
+                let audio_hit = rect_f(hit_x_left, cy, hit_x_w, audio_h);
+                let vol_pct = (audio.volume * 100.0).round() as i32;
+                if self.is_hovered(audio_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, audio_rect, 9.0);
+                    }
+                    let tip = if audio.muted {
+                        "Control Center · Muted".to_string()
+                    } else {
+                        format!("Control Center · {vol_pct}%")
+                    };
+                    self.hovered_tooltip = Some((tip, mid_x, audio_rect.top + 17.0, 0.0));
                 }
-                let tip = if audio.muted {
-                    tr!("Control Center · Muted").to_string()
-                } else {
-                    format!("{} · {vol_pct}%", tr!("Control Center"))
-                };
-                self.hovered_tooltip = Some((tip, mid_x, audio_rect.top + 17.0, 0.0));
+                self.draw_control_center_glyph(
+                    mid_x,
+                    audio_rect.top + 17.0,
+                    audio.muted,
+                    is_liquid,
+                );
+                self.hits.push(HitZone {
+                    rect: audio_hit,
+                    visual_rect: audio_rect,
+                    action: DockAction::ToggleAudioPopup,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("Control Center".into()),
+                });
+                cy += audio_h;
             }
-            self.draw_control_center_glyph(mid_x, audio_rect.top + 17.0, audio.muted, is_liquid);
-            self.hits.push(HitZone {
-                rect: audio_hit,
-                visual_rect: audio_rect,
-                action: DockAction::ToggleAudioPopup,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("Control Center").into()),
-            });
-            cy += audio_h;
 
             // 5. Compact stacked System Stats (C / R / G %)
-            if cfg.dock_stats_enabled {
+            if budget.show_stats {
                 let stats_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, stats_h - 2.0);
                 let stats_hit = rect_f(hit_x_left, cy, hit_x_w, stats_h);
                 if self.is_hovered(stats_hit) {
@@ -3541,7 +4392,7 @@ impl DockView {
                     visual_rect: stats_rect,
                     action: DockAction::ToggleStatsPopup,
                     accent: (0.84, 0.90, 1.0),
-                    tooltip: Some(tr!("System Monitor").into()),
+                    tooltip: Some("System Monitor".into()),
                 });
                 cy += stats_h;
             }
@@ -3551,14 +4402,14 @@ impl DockView {
                 let tile_rect = rect_f(mid_x - 16.0, cy + 2.0, 32.0, 32.0);
                 let tile_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_MEDIA_SLOT);
                 let media_tip = if media.has_session && !media.title.trim().is_empty() {
-                    let state_lbl = if media.is_playing { tr!("Pause") } else { tr!("Play") };
+                    let state_lbl = if media.is_playing { "Pause" } else { "Play" };
                     if media.artist.trim().is_empty() {
                         format!("{state_lbl} · {}", media.title)
                     } else {
                         format!("{state_lbl} · {} — {}", media.title, media.artist)
                     }
                 } else {
-                    tr!("Media · Play/Pause").to_string()
+                    "Media · Play/Pause".to_string()
                 };
                 let hovered = self.is_hovered(tile_hit);
                 if hovered {
@@ -3617,9 +4468,9 @@ impl DockView {
                 let w_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_WEATHER_SLOT);
                 let loaded = weather.has_data && !weather.city.trim().is_empty();
                 let w_tip = if loaded {
-                    format!("{} · {}° · {}", weather.city, weather.temp_c, weather.condition)
+                    format_dock_weather_tooltip(weather, cfg.weather_use_fahrenheit)
                 } else {
-                    tr!("Weather").to_string()
+                    "Weather".to_string()
                 };
                 if self.is_hovered(w_hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3648,7 +4499,7 @@ impl DockView {
                     self.draw_weather_glyph(mid_x, cy + 11.5, 0.62, w_kind, 1.0);
                 }
                 let temp_str = if loaded {
-                    format!("{}°", weather.temp_c)
+                    format_temp(weather.temp_c, cfg.weather_use_fahrenheit)
                 } else {
                     "--°".to_string()
                 };
@@ -3673,12 +4524,67 @@ impl DockView {
                 cy += VERT_WEATHER_SLOT;
             }
 
+            // 5b2. Compact Vertical Stock Tile
+            if budget.show_stock {
+                let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
+                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_STOCK_SLOT);
+                let pct_rgb = if widgets.stock_name.is_empty() {
+                    (0.62, 0.66, 0.72)
+                } else if widgets.stock_up {
+                    (0.94, 0.32, 0.30)
+                } else {
+                    (0.20, 0.78, 0.42)
+                };
+                let tip = if widgets.stock_tooltip.trim().is_empty() {
+                    "Stocks · Empty".to_string()
+                } else {
+                    "Stocks · Click to open watchlist".to_string()
+                        + " · "
+                        + widgets.stock_tooltip
+                };
+                if self.is_hovered(hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 16.0, 0.0));
+                }
+                self.draw_inline_sub_pill_tinted(
+                    cfg,
+                    rect,
+                    8.0,
+                    Some(pct_rgb),
+                    if widgets.stock_name.is_empty() { 0.02 } else { 0.08 },
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.stock_pct,
+                    &self.fmt_side_widget,
+                    rect_f(rect.left, cy + 3.0, 34.0, 13.0),
+                    (pct_rgb.0, pct_rgb.1, pct_rgb.2, 0.98),
+                );
+                self.surface.draw_text_themed(
+                    cfg,
+                    widgets.stock_price,
+                    &self.fmt_side_widget,
+                    rect_f(rect.left, cy + 16.0, 34.0, 13.0),
+                    (0.94, 0.96, 1.0, 0.96),
+                );
+                self.hits.push(HitZone {
+                    rect: hit,
+                    visual_rect: rect,
+                    action: DockAction::OpenStockWidget,
+                    accent: pct_rgb,
+                    tooltip: Some(tip),
+                });
+                cy += VERT_STOCK_SLOT;
+            }
+
             // 5c. Compact Vertical AI Tile
             if budget.show_ai {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_AI_SLOT);
                 let tip = if widgets.ai_tooltip.trim().is_empty() {
-                    tr!("AI Quota").to_string()
+                    "AI Quota".to_string()
                 } else {
                     widgets.ai_tooltip.to_string()
                 };
@@ -3738,7 +4644,7 @@ impl DockView {
             if budget.show_timer {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_TIMER_SLOT);
-                let tip = tr!("Focus Timer · {}").replace("{}", widgets.timer_text);
+                let tip = format!("Focus Timer · {}", widgets.timer_text);
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
                         self.draw_hover_pill(cfg, rect, 8.0);
@@ -3798,9 +4704,9 @@ impl DockView {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_SHELF_SLOT);
                 let tip = if widgets.shelf_preview.trim().is_empty() {
-                    tr!("Quick Shelf ({} items)").replace("{}", &widgets.shelf_count.to_string())
+                    format!("Quick Shelf ({} items)", widgets.shelf_count)
                 } else {
-                    tr!("Shelf ({}) · {}").replace("{}", &widgets.shelf_count.to_string()).replacen("{}", widgets.shelf_preview, 1)
+                    format!("Shelf ({}) · {}", widgets.shelf_count, widgets.shelf_preview)
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3844,69 +4750,16 @@ impl DockView {
                 cy += VERT_SHELF_SLOT;
             }
 
-            // 5e2. Compact Vertical Stock Tile
-            if budget.show_stock {
-                let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
-                let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_STOCK_SLOT);
-                let pct_rgb = if widgets.stock_name.is_empty() {
-                    (0.62, 0.66, 0.72)
-                } else if widgets.stock_up {
-                    (0.94, 0.32, 0.30)
-                } else {
-                    (0.20, 0.78, 0.42)
-                };
-                let tip = if widgets.stock_tooltip.trim().is_empty() {
-                    tr!("Stocks · Empty").to_string()
-                } else {
-                    tr!("Stocks · Click to open watchlist").to_string() + " · " + widgets.stock_tooltip
-                };
-                if self.is_hovered(hit) {
-                    if !cfg.liquid_lens_enabled {
-                        self.draw_hover_pill(cfg, rect, 8.0);
-                    }
-                    self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 16.0, 0.0));
-                }
-                self.draw_inline_sub_pill_tinted(
-                    cfg,
-                    rect,
-                    8.0,
-                    Some(pct_rgb),
-                    if widgets.stock_name.is_empty() { 0.02 } else { 0.08 },
-                );
-                self.surface.draw_text_themed(
-                    cfg,
-                    widgets.stock_pct,
-                    &self.fmt_side_widget,
-                    rect_f(rect.left, cy + 3.0, 34.0, 13.0),
-                    (pct_rgb.0, pct_rgb.1, pct_rgb.2, 0.98),
-                );
-                self.surface.draw_text_themed(
-                    cfg,
-                    widgets.stock_price,
-                    &self.fmt_side_widget,
-                    rect_f(rect.left, cy + 16.0, 34.0, 13.0),
-                    (0.94, 0.96, 1.0, 0.96),
-                );
-                self.hits.push(HitZone {
-                    rect: hit,
-                    visual_rect: rect,
-                    action: DockAction::OpenStockWidget,
-                    accent: pct_rgb,
-                    tooltip: Some(tip),
-                });
-                cy += VERT_STOCK_SLOT;
-            }
-
             // 5f. Compact Vertical Keep Awake Tile
             if budget.show_awake {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_AWAKE_SLOT);
                 let active = widgets.awake_badge.is_some();
-                let label = widgets.awake_badge.unwrap_or(tr!("Off"));
+                let label = widgets.awake_badge.unwrap_or("Off");
                 let tip = if let Some(b) = widgets.awake_badge {
-                    tr!("Keep Awake · {b}").replace("{b}", b)
+                    format!("Keep Awake · {b}")
                 } else {
-                    tr!("Keep Awake · Off").to_string()
+                    "Keep Awake · Off".to_string()
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -3959,9 +4812,9 @@ impl DockView {
                 let rect = rect_f(mid_x - 17.0, cy + 2.0, 34.0, 28.0);
                 let hit = rect_f(hit_x_left, cy, hit_x_w, VERT_BATTERY_SLOT);
                 let tip = if widgets.battery_has_battery {
-                    tr!("Battery {}%").replace("{}", &widgets.battery_pct.to_string())
+                    format!("Battery {}%", widgets.battery_pct)
                 } else {
-                    tr!("AC Power").to_string()
+                    "AC Power".to_string()
                 };
                 if self.is_hovered(hit) {
                     if !cfg.liquid_lens_enabled {
@@ -4020,17 +4873,17 @@ impl DockView {
                     (
                         QuickToolGlyph::ColorPicker,
                         DockAction::StartColorPicker,
-                        tr!("Color Picker (Ctrl+Alt+P)"),
+                        "Color Picker (Ctrl+Alt+P)",
                     ),
                     (
                         QuickToolGlyph::RegionSnip,
                         DockAction::StartRegionSnip,
-                        tr!("Screen Snip (Ctrl+Alt+S)"),
+                        "Screen Snip (Ctrl+Alt+S)",
                     ),
                     (
                         QuickToolGlyph::TextExtract,
                         DockAction::StartTextExtract,
-                        tr!("Text OCR (Ctrl+Alt+O)"),
+                        "Text OCR (Ctrl+Alt+O)",
                     ),
                 ];
                 let btn_h = 18.0f32;
@@ -4107,86 +4960,92 @@ impl DockView {
             }
 
             // 6. Compact 2-line Clock
-            let clock_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, clock_h - 2.0);
-            let clock_hit = rect_f(hit_x_left, cy, hit_x_w, clock_h);
-            if self.is_hovered(clock_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, clock_rect, 9.0);
+            if core.show_clock {
+                let clock_rect = rect_f(x0 + 4.0, cy + 1.0, dock_w - 8.0, clock_h - 2.0);
+                let clock_hit = rect_f(hit_x_left, cy, hit_x_w, clock_h);
+                if self.is_hovered(clock_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, clock_rect, 9.0);
+                    }
+                    self.hovered_tooltip = Some((
+                        format!("Clock · {}", stats.clock_text),
+                        mid_x,
+                        cy + clock_h * 0.5,
+                        0.0,
+                    ));
                 }
-                self.hovered_tooltip = Some((
-                    format!("Clock · {}", stats.clock_text),
-                    mid_x,
-                    cy + clock_h * 0.5,
-                    0.0,
-                ));
+                let (time_line, suffix_line) = split_clock_lines(&stats.clock_text);
+                let clock_fg = if is_liquid {
+                    (1.0, 1.0, 1.0, 1.0)
+                } else {
+                    (0.97, 0.97, 0.99, 0.98)
+                };
+                if let Some(suffix) = suffix_line {
+                    self.surface.draw_text_themed(
+                        cfg,
+                        time_line,
+                        &self.fmt_side_clock_top,
+                        rect_f(x0 + 2.0, cy + 4.0, dock_w - 4.0, 16.0),
+                        clock_fg,
+                    );
+                    self.surface.draw_text_themed(
+                        cfg,
+                        suffix,
+                        &self.fmt_side_clock_sub,
+                        rect_f(x0 + 2.0, cy + 19.0, dock_w - 4.0, 13.0),
+                        if is_liquid {
+                            (0.90, 0.94, 1.0, 0.88)
+                        } else {
+                            (0.72, 0.75, 0.82, 0.88)
+                        },
+                    );
+                } else {
+                    self.surface.draw_text_themed(
+                        cfg,
+                        time_line,
+                        &self.fmt_side_clock_top,
+                        rect_f(x0 + 2.0, cy + 4.0, dock_w - 4.0, clock_h - 8.0),
+                        clock_fg,
+                    );
+                }
+                self.hits.push(HitZone {
+                    rect: clock_hit,
+                    visual_rect: clock_rect,
+                    action: DockAction::ToggleClockPopup,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("Clock & Calendar".into()),
+                });
+                cy += clock_h;
             }
-            let (time_line, suffix_line) = split_clock_lines(&stats.clock_text);
-            let clock_fg = if is_liquid {
-                (1.0, 1.0, 1.0, 1.0)
-            } else {
-                (0.97, 0.97, 0.99, 0.98)
-            };
-            if let Some(suffix) = suffix_line {
-                self.surface.draw_text_themed(
-                    cfg,
-                    time_line,
-                    &self.fmt_side_clock_top,
-                    rect_f(x0 + 2.0, cy + 4.0, dock_w - 4.0, 16.0),
-                    clock_fg,
-                );
-                self.surface.draw_text_themed(
-                    cfg,
-                    suffix,
-                    &self.fmt_side_clock_sub,
-                    rect_f(x0 + 2.0, cy + 19.0, dock_w - 4.0, 13.0),
-                    if is_liquid {
-                        (0.90, 0.94, 1.0, 0.88)
-                    } else {
-                        (0.72, 0.75, 0.82, 0.88)
-                    },
-                );
-            } else {
-                self.surface.draw_text_themed(
-                    cfg,
-                    time_line,
-                    &self.fmt_side_clock_top,
-                    rect_f(x0 + 2.0, cy + 4.0, dock_w - 4.0, clock_h - 8.0),
-                    clock_fg,
-                );
-            }
-            self.hits.push(HitZone {
-                rect: clock_hit,
-                visual_rect: clock_rect,
-                action: DockAction::ToggleClockPopup,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("Clock & Calendar").into()),
-            });
-            cy += clock_h;
 
             // Horizontal hairline divider
-            self.surface
-                .draw_line(x0 + 11.0, cy + 4.0, x0 + dock_w - 11.0, cy + 4.0, 1.0, div_col);
-            cy += 10.0;
+            if budget.dividers.show_right_divider {
+                self.surface
+                    .draw_line(x0 + 11.0, cy + 4.0, x0 + dock_w - 11.0, cy + 4.0, 1.0, div_col);
+                cy += 10.0;
+            }
 
             // 7. System Tray chevron (> on Left, < on Right)
-            let tray_w = util_max_w.min(30.0);
-            let tray_rect = rect_f(mid_x - tray_w * 0.5, cy + 1.0, tray_w, 26.0);
-            let tray_hit = rect_f(hit_x_left, cy, hit_x_w, 28.0);
-            if self.is_hovered(tray_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, tray_rect, 8.0);
+            if core.show_tray {
+                let tray_w = util_max_w.min(30.0);
+                let tray_rect = rect_f(mid_x - tray_w * 0.5, cy + 1.0, tray_w, 26.0);
+                let tray_hit = rect_f(hit_x_left, cy, hit_x_w, 28.0);
+                if self.is_hovered(tray_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, tray_rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some(("System Tray".into(), mid_x, cy + 14.0, 0.0));
                 }
-                self.hovered_tooltip = Some((tr!("System Tray").into(), mid_x, cy + 14.0, 0.0));
+                self.draw_tray_chevron(mid_x, cy + 14.0, pos, glyph_col);
+                self.hits.push(HitZone {
+                    rect: tray_hit,
+                    visual_rect: tray_rect,
+                    action: DockAction::ToggleTrayPopup,
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: Some("System Tray".into()),
+                });
+                cy += 28.0;
             }
-            self.draw_tray_chevron(mid_x, cy + 14.0, pos, glyph_col);
-            self.hits.push(HitZone {
-                rect: tray_hit,
-                visual_rect: tray_rect,
-                action: DockAction::ToggleTrayPopup,
-                accent: DEFAULT_PLATINUM_ACCENT,
-                tooltip: Some(tr!("System Tray").into()),
-            });
-            cy += 28.0;
 
             // 7a. 1-click App Update button (visible only when an update is available and fits)
             if budget.show_update_btn {
@@ -4194,7 +5053,7 @@ impl DockView {
                     let upd_rect = rect_f(mid_x - 13.0, cy + 1.0, 26.0, 26.0);
                     let upd_hit = rect_f(hit_x_left, cy, hit_x_w, VERT_UPDATE_SLOT);
                     let hovered = self.is_hovered(upd_hit);
-                    let tip = tr!("Update {tag} ready").replace("{tag}", &tag);
+                    let tip = format!("Update {tag} ready");
                     if hovered {
                         self.hovered_tooltip = Some((tip.clone(), mid_x, cy + 14.0, 0.0));
                     }
@@ -4253,30 +5112,32 @@ impl DockView {
             }
 
             // 8. Recycle Bin (stationary utility icon)
-            let bin_w = util_max_w.min(34.0);
-            let bin_rect = rect_f(mid_x - bin_w * 0.5, cy + 1.0, bin_w, 32.0);
-            let bin_hit = rect_f(hit_x_left, cy, hit_x_w, 34.0);
-            let bin_cy = cy + 17.0;
-            if self.is_hovered(bin_hit) {
-                if !cfg.liquid_lens_enabled {
-                    self.draw_hover_pill(cfg, bin_rect, 8.0);
+            if core.show_recycle_bin {
+                let bin_w = util_max_w.min(34.0);
+                let bin_rect = rect_f(mid_x - bin_w * 0.5, cy + 1.0, bin_w, 32.0);
+                let bin_hit = rect_f(hit_x_left, cy, hit_x_w, 34.0);
+                let bin_cy = cy + 17.0;
+                if self.is_hovered(bin_hit) {
+                    if !cfg.liquid_lens_enabled {
+                        self.draw_hover_pill(cfg, bin_rect, 8.0);
+                    }
+                    self.hovered_tooltip = Some(("Recycle Bin".into(), mid_x, bin_cy, 0.0));
                 }
-                self.hovered_tooltip = Some((tr!("Recycle Bin").into(), mid_x, bin_cy, 0.0));
+                if let Some(bmp) = &self.recycle_bmp {
+                    self.surface.draw_bitmap(
+                        bmp,
+                        rect_f(mid_x - 14.0, bin_cy - 14.0, 28.0, 28.0),
+                        1.0,
+                    );
+                }
+                self.hits.push(HitZone {
+                    rect: bin_hit,
+                    visual_rect: bin_rect,
+                    action: DockAction::OpenRecycleBin,
+                    accent: self.recycle_accent,
+                    tooltip: Some("Recycle Bin".into()),
+                });
             }
-            if let Some(bmp) = &self.recycle_bmp {
-                self.surface.draw_bitmap(
-                    bmp,
-                    rect_f(mid_x - 14.0, bin_cy - 14.0, 28.0, 28.0),
-                    1.0,
-                );
-            }
-            self.hits.push(HitZone {
-                rect: bin_hit,
-                visual_rect: bin_rect,
-                action: DockAction::OpenRecycleBin,
-                accent: self.recycle_accent,
-                tooltip: Some(tr!("Recycle Bin").into()),
-            });
 
             // Dragged pinned icon rendered on top along Y (lifted inward along X at 1.16x)
             if let Some((ref drag_id, drag_y)) = active_drag {
@@ -4305,13 +5166,13 @@ impl DockView {
         let max_cross = (dock_thickness - 4.0).max(28.0);
         let (base_w, base_h) = if vertical {
             (
-                self.droplet_w.value.clamp(18.0, max_cross),
-                self.droplet_h.value.clamp(18.0, 64.0),
+                self.droplet_w.value.clamp(10.0, max_cross),
+                self.droplet_h.value.clamp(10.0, 64.0),
             )
         } else {
             (
-                self.droplet_w.value.clamp(18.0, 150.0),
-                self.droplet_h.value.clamp(18.0, max_cross),
+                self.droplet_w.value.clamp(10.0, 150.0),
+                self.droplet_h.value.clamp(10.0, max_cross),
             )
         };
         let raw_vel = if vertical {
@@ -4535,6 +5396,26 @@ impl DockView {
                     .draw_line(cx - 2.5, cy, cx + 2.5, cy + 5.0, 1.8, col);
             }
         }
+    }
+
+    fn draw_app_badge(&self, item: &DockAppItem, icon_rect: D2D_RECT_F) {
+        let count = badge_count_for_item(item, &self.app_badges);
+        let Some(text) = format_badge_count(count) else {
+            return;
+        };
+        let pill = badge_pill_rect(icon_rect, &text, self.host_width, self.host_height);
+        let h = pill.bottom - pill.top;
+        let w = pill.right - pill.left;
+        let radius = h * 0.5;
+        let shadow_rect = rect_f(pill.left, pill.top + 1.0, w, h);
+        self.surface
+            .fill_rounded_rect(shadow_rect, radius, (0.0, 0.0, 0.0, 0.35));
+        self.surface
+            .fill_rounded_rect(pill, radius, (0.96, 0.24, 0.22, 0.96));
+        self.surface
+            .stroke_rounded_rect(pill, radius, 0.9, (1.0, 1.0, 1.0, 0.42));
+        self.surface
+            .draw_text(&text, &self.fmt_badge, pill, (1.0, 1.0, 1.0, 0.99));
     }
 
     fn draw_launch_fx(
@@ -5320,7 +6201,8 @@ fn ai_quota_ring_color(pct: Option<u8>) -> (f32, f32, f32, f32) {
 
 fn ai_provider_short_label(provider: Option<AiProvider>, fallback: &str) -> &str {
     match provider {
-        Some(p) => p.short_tag(),
+        Some(AiProvider::Claude) => "Claude",
+        Some(AiProvider::Codex) => "GPT",
         None => {
             if fallback.trim().is_empty() {
                 "AI"
@@ -6087,9 +6969,9 @@ fn droplet_target_for_zone(
         }
         DockAction::ActivateApp(_) | DockAction::AdjustVolume(_) => {
             if vertical {
-                (raw_w.clamp(28.0, max_cross), raw_h.clamp(26.0, 56.0))
+                (raw_w.clamp(28.0, max_cross), raw_h.clamp(10.0, 56.0))
             } else {
-                (raw_w.clamp(26.0, 150.0), raw_h.clamp(28.0, max_cross))
+                (raw_w.clamp(10.0, 150.0), raw_h.clamp(28.0, max_cross))
             }
         }
         DockAction::MediaPrevious
@@ -6110,10 +6992,10 @@ fn droplet_target_for_zone(
             (d, d)
         }
         DockAction::OpenWeatherWidget
+        | DockAction::OpenStockWidget
         | DockAction::OpenAiWidget
         | DockAction::OpenTimerWidget
         | DockAction::OpenShelfWidget
-        | DockAction::OpenStockWidget
         | DockAction::CycleAwakeWidget => {
             if vertical {
                 (raw_w.clamp(28.0, max_cross), raw_h.clamp(28.0, 36.0))
@@ -6210,6 +7092,64 @@ fn extract_dominant_accent(raw: &RawIcon) -> (f32, f32, f32) {
         (r * lift).clamp(0.0, 1.0),
         (g * lift).clamp(0.0, 1.0),
         (b * lift).clamp(0.0, 1.0),
+    )
+}
+
+fn any_maximized_app_on_monitor(items: &[DockAppItem], bounds: RECT) -> bool {
+    let target_hmon = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
+    if target_hmon.0.is_null() {
+        return false;
+    }
+    let mon_w = (bounds.right - bounds.left).max(1);
+    let mon_h = (bounds.bottom - bounds.top).max(1);
+    for item in items {
+        for &hwnd in &item.hwnds {
+            unsafe {
+                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    continue;
+                }
+                if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != target_hmon {
+                    continue;
+                }
+                if IsZoomed(hwnd).as_bool() {
+                    return true;
+                }
+                let mut r = RECT::default();
+                let got_dwm = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut r as *mut _ as *mut _,
+                    std::mem::size_of::<RECT>() as u32,
+                )
+                .is_ok();
+                if !got_dwm && GetWindowRect(hwnd, &mut r).is_err() {
+                    continue;
+                }
+                let win_w = r.right - r.left;
+                let win_h = r.bottom - r.top;
+                if win_w * 100 >= mon_w * 96 && win_h * 100 >= mon_h * 92 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn format_dock_weather_tooltip(weather: &WeatherSnapshot, use_fahrenheit: bool) -> String {
+    format!(
+        "{} · {} · {}",
+        weather.city,
+        format_temp(weather.temp_c, use_fahrenheit),
+        weather.condition
+    )
+}
+
+fn format_dock_weather_hilo(high_c: f64, low_c: f64, use_fahrenheit: bool) -> String {
+    format!(
+        "{}/{}",
+        format_temp(high_c, use_fahrenheit),
+        format_temp(low_c, use_fahrenheit)
     )
 }
 
@@ -6876,7 +7816,7 @@ mod tests {
             visual_rect: rect_f(636.0, 83.0, 34.0, 34.0),
             action: DockAction::OpenRecycleBin,
             accent: DEFAULT_PLATINUM_ACCENT,
-            tooltip: Some(tr!("Recycle Bin").into()),
+            tooltip: Some("Recycle Bin".into()),
         };
         let (_, _, sw, sh, _) = droplet_target_for_zone(&stack_zone, 48.0, false);
         let (_, _, bw, bh, _) = droplet_target_for_zone(&bin_zone, 48.0, false);
@@ -7316,10 +8256,10 @@ mod tests {
             want_awake: true,
             want_battery: true,
             want_weather: true,
+            want_stock: true,
             want_ai: true,
             want_timer: true,
             want_shelf: true,
-            want_stock: true,
             want_tools: true,
             want_media: true,
         };
@@ -7370,10 +8310,10 @@ mod tests {
             want_awake: true,
             want_battery: true,
             want_weather: true,
+            want_stock: true,
             want_ai: true,
             want_timer: true,
             want_shelf: true,
-            want_stock: true,
             want_tools: true,
             want_media: true,
         };
@@ -7409,6 +8349,988 @@ mod tests {
             let (_, _, w, h, _) = droplet_target_for_zone(&z, 48.0, false);
             assert!((18.0..=20.0).contains(&w));
             assert!((18.0..=20.0).contains(&h));
+        }
+    }
+
+    #[test]
+    fn normalize_badge_app_key_and_lookup_match_variants_without_double_counting() {
+        assert_eq!(normalize_badge_app_key("  Discord.exe "), "discord");
+        assert_eq!(normalize_badge_app_key("Google Chrome"), "chrome");
+        assert_eq!(normalize_badge_app_key("chrome.exe"), "chrome");
+        assert_eq!(normalize_badge_app_key("ms-teams.exe"), "teams");
+        assert_eq!(normalize_badge_app_key("Microsoft Teams"), "teams");
+
+        let mut discord = dummy_item("pin:discord");
+        discord.name = "Discord".to_string();
+        discord.exe_path = r"C:\Users\demo\AppData\Local\Discord\app-1.0\Discord.exe".to_string();
+
+        let mut chrome = dummy_item("pin:chrome");
+        chrome.name = "Google Chrome".to_string();
+        chrome.exe_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string();
+
+        let mut badges = HashMap::new();
+        badges.insert("discord".to_string(), 4);
+        badges.insert("Discord.exe".to_string(), 4);
+        badges.insert("Chrome".to_string(), 12);
+
+        assert_eq!(badge_count_for_item(&discord, &badges), 4);
+        assert_eq!(badge_count_for_item(&chrome, &badges), 12);
+
+        let slack = dummy_item("Slack");
+        assert_eq!(badge_count_for_item(&slack, &badges), 0);
+    }
+
+    #[test]
+    fn format_badge_count_caps_at_99_plus() {
+        assert_eq!(format_badge_count(0), None);
+        assert_eq!(format_badge_count(1), Some("1".to_string()));
+        assert_eq!(format_badge_count(99), Some("99".to_string()));
+        assert_eq!(format_badge_count(142), Some("99+".to_string()));
+    }
+
+    #[test]
+    fn badge_pill_rect_stays_inside_host_bounds_when_magnified() {
+        // Horizontal magnified icon near top/right edge of host
+        let horiz_icon = rect_f(755.0, 2.0, 64.0, 64.0);
+        let pill_h = badge_pill_rect(horiz_icon, "99+", 800.0, 96.0);
+        assert!(pill_h.left >= 2.0);
+        assert!(pill_h.top >= 2.0);
+        assert!(pill_h.right <= 798.0);
+        assert!(pill_h.bottom <= 94.0);
+        let h_height = pill_h.bottom - pill_h.top;
+        assert!((15.5..=16.5).contains(&h_height));
+        assert!((pill_h.right - pill_h.left) >= 23.0);
+
+        // Vertical magnified icon near right/bottom edge of host
+        let vert_icon = rect_f(32.0, 748.0, 60.0, 60.0);
+        let pill_v = badge_pill_rect(vert_icon, "3", 96.0, 800.0);
+        assert!(pill_v.left >= 2.0);
+        assert!(pill_v.top >= 2.0);
+        assert!(pill_v.right <= 94.0);
+        assert!(pill_v.bottom <= 798.0);
+        let v_w = pill_v.right - pill_v.left;
+        let v_h = pill_v.bottom - pill_v.top;
+        assert!((v_w - v_h).abs() < 0.01);
+    }
+
+    #[test]
+    fn dock_weather_formatting_respects_celsius_and_fahrenheit() {
+        let snap = WeatherSnapshot {
+            city: "New Delhi".into(),
+            condition: "Clear".into(),
+            temp_c: 20.0,
+            high_c: 25.0,
+            low_c: 10.0,
+            has_data: true,
+            ..Default::default()
+        };
+        assert_eq!(format_dock_weather_tooltip(&snap, false), "New Delhi · 20.0° · Clear");
+        assert_eq!(format_dock_weather_tooltip(&snap, true), "New Delhi · 68.0° · Clear");
+        assert_eq!(format_dock_weather_hilo(25.0, 10.0, false), "25.0°/10.0°");
+        assert_eq!(format_dock_weather_hilo(25.0, 10.0, true), "77.0°/50.0°");
+    }
+
+    #[test]
+    fn dock_ai_provider_short_label_uses_gpt_for_codex() {
+        assert_eq!(ai_provider_short_label(Some(AiProvider::Claude), ""), "Claude");
+        assert_eq!(ai_provider_short_label(Some(AiProvider::Codex), ""), "GPT");
+        assert_eq!(ai_provider_short_label(None, ""), "AI");
+        assert_eq!(ai_provider_short_label(None, "Custom"), "Custom");
+    }
+
+    #[test]
+    fn hiding_dock_core_elements_collapses_horizontal_and_vertical_budgets_cleanly() {
+        let all_on = DockCoreElements::default();
+        let minimal = DockCoreElements {
+            show_start: false,
+            show_search: false,
+            show_audio: false,
+            show_clock: false,
+            show_tray: false,
+            show_recycle_bin: false,
+        };
+        let full_h = compute_horizontal_fixed_w_with_core(0, false, true, all_on);
+        let min_h = compute_horizontal_fixed_w_with_core(0, false, false, minimal);
+        // Only pad_x*2 (24) when every fixed control is hidden — zero dead post-apps gap
+        assert_eq!(min_h, 24.0);
+        assert!(full_h > min_h + 250.0);
+
+        let full_v =
+            compute_vertical_fixed_non_item_h_with_core(true, DockWidgetFlags::default(), 0, all_on);
+        let min_v =
+            compute_vertical_fixed_non_item_h_with_core(false, DockWidgetFlags::default(), 0, minimal);
+        // Only pad_y*2 (20) when every fixed control is hidden — zero dead post-apps gap
+        assert_eq!(min_v, 20.0);
+        assert!(full_v > min_v + 200.0);
+
+        // Zero orphan dividers & zero double dividers across edge combinations
+        let left_only = DockCoreElements {
+            show_start: true,
+            ..minimal
+        };
+        let right_only = DockCoreElements {
+            show_recycle_bin: true,
+            ..minimal
+        };
+        let ends_only = DockCoreElements {
+            show_start: true,
+            show_recycle_bin: true,
+            ..minimal
+        };
+
+        // Apps-only dock: no dividers, no trailing dead gap
+        let h_apps = compute_horizontal_dock_widgets_budget_with_core(
+            0,
+            4,
+            1920.0,
+            48.0,
+            false,
+            DockWidgetFlags::default(),
+            minimal,
+        );
+        assert_eq!(h_apps.fixed_w, 24.0);
+        assert!(!h_apps.dividers.show_left_divider);
+        assert!(!h_apps.dividers.show_post_apps_gap);
+        assert!(!h_apps.dividers.show_right_divider);
+
+        // Left-only with zero apps: no orphan trailing divider
+        let d_left_no_apps = left_only.divider_layout(false, false, false, 0);
+        assert!(!d_left_no_apps.show_left_divider);
+        assert!(!d_left_no_apps.show_right_divider);
+
+        // Right-only with zero apps: no orphan leading divider
+        let d_right_no_apps = right_only.divider_layout(false, false, false, 0);
+        assert!(!d_right_no_apps.show_left_divider);
+        assert!(!d_right_no_apps.show_right_divider);
+
+        // Start + Recycle Bin with zero apps & no middle: single divider (no double divider)
+        let d_ends_no_apps = ends_only.divider_layout(false, false, false, 0);
+        assert!(d_ends_no_apps.show_left_divider);
+        assert!(!d_ends_no_apps.show_post_apps_gap);
+        assert!(!d_ends_no_apps.show_right_divider);
+
+        // Vertical apps-only dock: symmetric 20px padding, zero dividers
+        let v_apps = compute_vertical_dock_budget_with_core(
+            4,
+            0,
+            1000.0,
+            48.0,
+            false,
+            DockWidgetFlags::default(),
+            minimal,
+        );
+        assert_eq!(v_apps.fixed_non_item_h, 20.0);
+        assert!(!v_apps.dividers.show_left_divider);
+        assert!(!v_apps.dividers.show_post_apps_gap);
+        assert!(!v_apps.dividers.show_right_divider);
+    }
+
+    #[test]
+    fn horizontal_and_vertical_overflow_16_apps_4_stacks_and_mixed_core_controls_never_clip_or_overlap() {
+        let stacks: Vec<DockStackConfig> = (0..4)
+            .map(|i| DockStackConfig {
+                id: format!("stack:{i}"),
+                name: format!("Folder {i}"),
+                path: format!(r"C:\Folder{i}"),
+                icon: StackIcon::Auto,
+                color: StackColor::Auto,
+                custom_icon_path: None,
+            })
+            .collect();
+
+        let core_variants = [
+            DockCoreElements::default(),
+            DockCoreElements {
+                show_start: true,
+                show_search: false,
+                show_audio: false,
+                show_clock: true,
+                show_tray: false,
+                show_recycle_bin: true,
+            },
+            DockCoreElements {
+                show_start: false,
+                show_search: false,
+                show_audio: false,
+                show_clock: false,
+                show_tray: false,
+                show_recycle_bin: false,
+            },
+        ];
+
+        // Horizontal: 16 apps + 4 stacks inside 752 DIP (768px host - 16px margin)
+        let avail_w = 752.0_f32;
+        for core in core_variants {
+            let b = compute_horizontal_dock_widgets_budget_with_core(
+                stacks.len(),
+                16,
+                avail_w,
+                48.0,
+                true,
+                DockWidgetFlags::default(),
+                core,
+            );
+            let total_w = b.fixed_non_item_w + b.stacks_total_w + 16.0 * b.app_slot;
+            assert!(
+                total_w <= avail_w + 0.5,
+                "horizontal 16 apps + 4 stacks ({total_w}) must fit <= {avail_w} for {core:?}"
+            );
+            assert!(b.app_icon_base <= b.app_slot + 0.01);
+            assert!(b.stack_icon_base <= b.stack_slot + 0.01);
+
+            let strip_start = 400.0;
+            let zones = build_stack_hit_zones(
+                &stacks,
+                false,
+                strip_start,
+                24.0,
+                36.0,
+                0.0,
+                48.0,
+                b.stack_slot,
+            );
+            assert_eq!(zones.len(), 4);
+            for w in zones.windows(2) {
+                assert!(
+                    w[0].rect.right <= w[1].rect.left + 0.01,
+                    "adjacent horizontal stack hitboxes must not overlap"
+                );
+            }
+            let recycle_left = strip_start + 4.0 * b.stack_slot;
+            assert!(zones[3].rect.right <= recycle_left + 0.01);
+        }
+
+        // Direct compute_app_slot_metrics also stays strictly within available length
+        let (slot, icon, _) = compute_app_slot_metrics(16, 266.0, 48.0, false);
+        assert!(16.0 * slot <= 266.0 + 0.01);
+        assert!(icon <= slot + 0.01);
+
+        // Vertical: 16 apps + 4 stacks across both 752 DIP and tight 464 DIP viewports
+        for max_h in [752.0_f32, 464.0_f32] {
+            for core in core_variants {
+                let b = compute_vertical_dock_budget_with_core(
+                    16,
+                    stacks.len(),
+                    max_h,
+                    48.0,
+                    true,
+                    DockWidgetFlags::default(),
+                    core,
+                );
+                let total_h = b.fixed_non_item_h + b.stacks_total_h + 16.0 * b.app_slot;
+                assert!(
+                    total_h <= max_h + 0.5,
+                    "vertical 16 apps + 4 stacks ({total_h}) must fit <= {max_h} for {core:?}"
+                );
+                assert!(b.app_icon_base <= b.app_slot + 0.01);
+                assert!(b.stack_icon_base <= b.stack_slot + 0.01);
+                let zones = build_stack_hit_zones(
+                    &stacks,
+                    true,
+                    200.0,
+                    24.0,
+                    34.0,
+                    0.0,
+                    48.0,
+                    b.stack_slot,
+                );
+                for w in zones.windows(2) {
+                    assert!(
+                        w[0].rect.bottom <= w[1].rect.top + 0.01,
+                        "adjacent vertical stack hitboxes must not overlap"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crowded_640_dip_16_apps_4_stacks_drives_exact_fisheye_spring_selection_for_every_center() {
+        let cfg = AppConfig {
+            magnification_enabled: true,
+            magnification_max_scale: 1.48,
+            dock_height: 48.0,
+            dock_bottom_gap: 8.0,
+            ..AppConfig::default()
+        };
+        let core = DockCoreElements::from_cfg(&cfg);
+        let item_count = 16usize;
+        let stack_count = 4usize;
+
+        for pos in [
+            DockPosition::Bottom,
+            DockPosition::Top,
+            DockPosition::Left,
+            DockPosition::Right,
+        ] {
+            let vertical = pos.is_vertical();
+            let (host_w, host_h) = if vertical {
+                (240.0_f32, 640.0_f32)
+            } else {
+                (640.0_f32, 136.0_f32)
+            };
+            let max_dock_len = 640.0_f32 - 16.0;
+
+            let (base_slot, icon_base, mag_gain, fixed_len, avail_apps_len, dividers) = if vertical
+            {
+                let b = compute_vertical_dock_budget_with_core(
+                    item_count,
+                    stack_count,
+                    max_dock_len,
+                    cfg.dock_height,
+                    cfg.dock_stats_enabled,
+                    DockWidgetFlags::from_cfg(&cfg, false),
+                    core,
+                );
+                (
+                    b.app_slot,
+                    b.app_icon_base,
+                    b.mag_gain,
+                    b.fixed_non_item_h + b.stacks_total_h,
+                    b.avail_apps_h,
+                    b.dividers,
+                )
+            } else {
+                let b = compute_horizontal_dock_widgets_budget_with_core(
+                    stack_count,
+                    item_count,
+                    max_dock_len,
+                    cfg.dock_height,
+                    cfg.dock_stats_enabled,
+                    DockWidgetFlags::from_cfg(&cfg, false),
+                    core,
+                );
+                (
+                    b.app_slot,
+                    b.app_icon_base,
+                    b.mag_gain,
+                    b.fixed_w,
+                    b.avail_apps_w,
+                    b.dividers,
+                )
+            };
+
+            // Must actually exercise the crowded < 22 DIP regime on both axes
+            assert!(
+                base_slot > 0.0 && base_slot < 22.0,
+                "{pos:?}: expected crowded base_slot < 22.0, got {base_slot}"
+            );
+            assert!(
+                app_visual_slot_extent(base_slot, icon_base) <= base_slot,
+                "{pos:?}: crowded visual slot extent must stay <= base_slot ({base_slot})"
+            );
+
+            let leading_offset = compute_app_strip_leading_offset(vertical, core, dividers);
+            let rest_dock_rect = compute_dock_capsule_rect(
+                pos,
+                host_w,
+                host_h,
+                fixed_len + item_count as f32 * base_slot,
+                cfg.dock_height,
+                cfg.dock_bottom_gap,
+                0.0,
+            );
+            let rest_apps_start = (if vertical {
+                rest_dock_rect.top
+            } else {
+                rest_dock_rect.left
+            }) + leading_offset;
+
+            // Exercise every single app center 0..16, including rightmost/bottommost apps
+            for target_idx in 0..item_count {
+                let mut springs = vec![Spring::dock_fisheye(1.0); item_count];
+                let center_axis = rest_apps_start + (target_idx as f32 + 0.5) * base_slot;
+                let mouse_pos = if vertical {
+                    ((rest_dock_rect.left + rest_dock_rect.right) * 0.5, center_axis)
+                } else {
+                    (center_axis, (rest_dock_rect.top + rest_dock_rect.bottom) * 0.5)
+                };
+
+                let mut dock_rect = rest_dock_rect;
+                let mut apps_start_axis = Some(rest_apps_start);
+                let mut apps_end_axis = Some(rest_apps_start + item_count as f32 * base_slot);
+                let mut last_slots = vec![base_slot; item_count];
+
+                for _ in 0..120 {
+                    let (r_start, b_start, b_end, resolved_slot, sigma) =
+                        resolve_dock_fisheye_params(
+                            pos,
+                            dock_rect,
+                            Some(rest_apps_start),
+                            apps_start_axis,
+                            apps_end_axis,
+                            base_slot,
+                            item_count,
+                            stack_count,
+                            false,
+                            &cfg,
+                        );
+                    assert!((resolved_slot - base_slot).abs() < 1e-4);
+
+                    update_app_fisheye_springs_with_band(
+                        pos,
+                        dock_rect,
+                        r_start,
+                        b_start,
+                        b_end,
+                        resolved_slot,
+                        sigma,
+                        Some(mouse_pos),
+                        false,
+                        false,
+                        &cfg,
+                        1.0 / 60.0,
+                        &mut springs,
+                    );
+
+                    let (slots, apps_total_len) = compute_active_app_slots(
+                        item_count,
+                        base_slot,
+                        mag_gain,
+                        avail_apps_len,
+                        &springs,
+                    );
+                    let total_len = fixed_len + apps_total_len;
+                    assert!(
+                        total_len <= max_dock_len + 0.5,
+                        "{pos:?} idx {target_idx}: active total_len ({total_len}) exceeded budget ({max_dock_len})"
+                    );
+                    dock_rect = compute_dock_capsule_rect(
+                        pos,
+                        host_w,
+                        host_h,
+                        total_len,
+                        cfg.dock_height,
+                        cfg.dock_bottom_gap,
+                        0.0,
+                    );
+                    let actual_start = (if vertical {
+                        dock_rect.top
+                    } else {
+                        dock_rect.left
+                    }) + leading_offset;
+                    apps_start_axis = Some(actual_start);
+                    apps_end_axis = Some(actual_start + apps_total_len);
+                    last_slots = slots;
+                }
+
+                // Target app spring must be strictly the peak and grow close to max_scale
+                let peak_val = springs[target_idx].value;
+                assert!(
+                    (peak_val - cfg.magnification_max_scale).abs() < 0.02,
+                    "{pos:?} idx {target_idx}: expected peak near {}, got {peak_val}",
+                    cfg.magnification_max_scale
+                );
+                for (other_idx, sp) in springs.iter().enumerate() {
+                    if other_idx != target_idx {
+                        assert!(
+                            sp.value < peak_val - 0.01,
+                            "{pos:?} idx {target_idx}: neighbor {other_idx} ({}) must be strictly below peak ({peak_val})",
+                            sp.value
+                        );
+                    }
+                }
+
+                // Verify active rendered slot placement & hit containment for target_idx
+                let active_start = apps_start_axis.unwrap()
+                    + last_slots[..target_idx].iter().sum::<f32>();
+                let active_end = active_start + last_slots[target_idx];
+                assert!(
+                    center_axis >= active_start && center_axis <= active_end,
+                    "{pos:?} idx {target_idx}: hovered center {center_axis} outside active slot [{active_start}, {active_end}]"
+                );
+                let vis_extent = app_visual_slot_extent(last_slots[target_idx], icon_base);
+                let visual_rect = if vertical {
+                    rect_f(dock_rect.left + 3.0, active_start, cfg.dock_height - 6.0, vis_extent)
+                } else {
+                    rect_f(active_start, dock_rect.top + 3.0, vis_extent, cfg.dock_height - 6.0)
+                };
+                let z = HitZone {
+                    rect: visual_rect,
+                    visual_rect,
+                    action: DockAction::ActivateApp(target_idx),
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: None,
+                };
+                let (_, _, dw, dh, _) = droplet_target_for_zone(&z, cfg.dock_height, vertical);
+                let primary_drop = if vertical { dh } else { dw };
+                assert!(
+                    primary_drop <= last_slots[target_idx] + 0.01,
+                    "{pos:?} idx {target_idx}: droplet primary extent ({primary_drop}) exceeded crowded slot ({})",
+                    last_slots[target_idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn axis_origin_without_start_search_and_rightmost_app_growth_stay_aligned_on_both_axes() {
+        // 1. Minimal core controls (Start & Search hidden) shift axis origin on both axes;
+        // fallback origin resolution (before first render) must match rendered leading_offset.
+        let min_cfg = AppConfig {
+            magnification_enabled: true,
+            magnification_max_scale: 1.48,
+            dock_start_enabled: false,
+            dock_search_enabled: false,
+            ..AppConfig::default()
+        };
+        let min_core = DockCoreElements::from_cfg(&min_cfg);
+        for pos in [DockPosition::Bottom, DockPosition::Left] {
+            let vertical = pos.is_vertical();
+            let dock_rect = compute_dock_capsule_rect(pos, 640.0, 640.0, 520.0, 48.0, 8.0, 0.0);
+            let dividers = min_core.divider_layout(true, true, false, 4);
+            let expected_start = (if vertical {
+                dock_rect.top
+            } else {
+                dock_rect.left
+            }) + compute_app_strip_leading_offset(vertical, min_core, dividers);
+            let (fallback_start, _, _, resolved_slot, _) = resolve_dock_fisheye_params(
+                pos,
+                dock_rect,
+                None,
+                None,
+                None,
+                14.5,
+                16,
+                4,
+                false,
+                &min_cfg,
+            );
+            assert!((fallback_start - expected_start).abs() < 1e-4);
+            assert!((resolved_slot - 14.5).abs() < 1e-4);
+        }
+
+        // 2. Uncrowded dock where rightmost app magnification grows the capsule:
+        // hovering near the active outer edge of app 15 stays in-band with app 15 as peak.
+        let cfg = AppConfig {
+            magnification_enabled: true,
+            magnification_max_scale: 1.48,
+            ..AppConfig::default()
+        };
+        let core = DockCoreElements::from_cfg(&cfg);
+        let item_count = 16usize;
+        let b = compute_horizontal_dock_widgets_budget_with_core(
+            4,
+            item_count,
+            1920.0 - 16.0,
+            cfg.dock_height,
+            cfg.dock_stats_enabled,
+            DockWidgetFlags::from_cfg(&cfg, false),
+            core,
+        );
+        let leading = compute_app_strip_leading_offset(false, core, b.dividers);
+        let rest_dock = compute_dock_capsule_rect(
+            DockPosition::Bottom,
+            1920.0,
+            136.0,
+            b.fixed_w + item_count as f32 * b.app_slot,
+            cfg.dock_height,
+            cfg.dock_bottom_gap,
+            0.0,
+        );
+        let rest_start = rest_dock.left + leading;
+        let mut springs = vec![Spring::dock_fisheye(1.0); item_count];
+        let mut dock_rect = rest_dock;
+        let mut actual_start = rest_start;
+        let mut actual_end = rest_start + item_count as f32 * b.app_slot;
+        let mut mouse_x = rest_start + 15.5 * b.app_slot;
+
+        for step in 0..120 {
+            let (r_start, b_start, b_end, slot, sigma) = resolve_dock_fisheye_params(
+                DockPosition::Bottom,
+                dock_rect,
+                Some(rest_start),
+                Some(actual_start),
+                Some(actual_end),
+                b.app_slot,
+                item_count,
+                4,
+                false,
+                &cfg,
+            );
+            let mouse_y = (dock_rect.top + dock_rect.bottom) * 0.5;
+            update_app_fisheye_springs_with_band(
+                DockPosition::Bottom,
+                dock_rect,
+                r_start,
+                b_start,
+                b_end,
+                slot,
+                sigma,
+                Some((mouse_x, mouse_y)),
+                false,
+                false,
+                &cfg,
+                1.0 / 60.0,
+                &mut springs,
+            );
+            let (slots, apps_total_w) = compute_active_app_slots(
+                item_count,
+                b.app_slot,
+                b.mag_gain,
+                b.avail_apps_w,
+                &springs,
+            );
+            dock_rect = compute_dock_capsule_rect(
+                DockPosition::Bottom,
+                1920.0,
+                136.0,
+                b.fixed_w + apps_total_w,
+                cfg.dock_height,
+                cfg.dock_bottom_gap,
+                0.0,
+            );
+            actual_start = dock_rect.left + leading;
+            actual_end = actual_start + apps_total_w;
+            if step == 40 {
+                // Move cursor toward the magnified outer edge of the rightmost app
+                mouse_x = actual_end - 4.0;
+                assert!(slots[15] > b.app_slot + 5.0);
+            }
+        }
+
+        let peak = springs[15].value;
+        assert!(peak > 1.25, "rightmost app should remain magnified at outer edge, got {peak}");
+        assert!(
+            springs[..15].iter().all(|s| s.value < peak),
+            "app 15 must remain strict peak at its outer magnified edge"
+        );
+
+        // 3. Crowded drag fallback (base_slot = 14.5 < 18.0) respects actual rest slot without 18px floor
+        let items: Vec<DockAppItem> = (0..4).map(|i| dummy_item(&format!("pin:{i}"))).collect();
+        let crowded_slot = 14.5_f32;
+        let strip_start = 108.0_f32;
+        let hits: Vec<HitZone> = (0..4)
+            .map(|i| {
+                let left = strip_start + i as f32 * crowded_slot;
+                HitZone {
+                    rect: rect_f(left, 20.0, crowded_slot, 48.0),
+                    visual_rect: rect_f(left, 20.0, crowded_slot, 48.0),
+                    action: DockAction::ActivateApp(i),
+                    accent: DEFAULT_PLATINUM_ACCENT,
+                    tooltip: None,
+                }
+            })
+            .collect();
+        let mut ptr = DockPointerState::default();
+        assert!(ptr.on_mouse_down(strip_start + 7.25, 40.0, false, &hits, &items));
+        // Empty pinned_slot_centers exercises the strip_start + slot_step fallback path
+        let (_, reorder) =
+            ptr.on_mouse_move(strip_start + 22.5, 40.0, true, &items, &[], strip_start, crowded_slot);
+        assert_eq!(reorder, Some(("pin:0".to_string(), 1)));
+    }
+
+    #[test]
+    fn crowded_dock_app_bitmaps_stay_within_active_slots_without_adjacent_overlap() {
+        let cfg = AppConfig {
+            magnification_enabled: true,
+            magnification_max_scale: 1.8,
+            dock_height: 48.0,
+            dock_bottom_gap: 8.0,
+            ..AppConfig::default()
+        };
+        let core = DockCoreElements::from_cfg(&cfg);
+        let flags = DockWidgetFlags::from_cfg(&cfg, false);
+
+        // Scenarios:
+        // 1. Crowded 640 DIP, 16 apps + 4 stacks, 1.8x magnification (reviewer repro)
+        // 2. Extreme crowding 480 DIP, 24 apps + 4 stacks, 1.8x magnification
+        // 3. Ample-space control 1920 DIP, 12 apps + 4 stacks, 1.8x magnification
+        let scenarios: [(&str, f32, usize, usize, bool); 3] = [
+            ("crowded_640_16x4", 640.0, 16, 4, false),
+            ("extreme_480_24x4", 480.0, 24, 4, false),
+            ("ample_1920_12x4", 1920.0, 12, 4, true),
+        ];
+
+        for (label, host_len, item_count, stack_count, expect_full_natural_growth) in scenarios {
+            for pos in [
+                DockPosition::Bottom,
+                DockPosition::Top,
+                DockPosition::Left,
+                DockPosition::Right,
+            ] {
+                let vertical = pos.is_vertical();
+                let (host_w, host_h) = if vertical {
+                    (240.0_f32, host_len)
+                } else {
+                    (host_len, 136.0_f32)
+                };
+                let max_dock_len = (host_len - 16.0).max(0.0);
+
+                let (base_slot, icon_base, mag_gain, fixed_len, avail_apps_len, dividers) =
+                    if vertical {
+                        let b = compute_vertical_dock_budget_with_core(
+                            item_count,
+                            stack_count,
+                            max_dock_len,
+                            cfg.dock_height,
+                            cfg.dock_stats_enabled,
+                            flags,
+                            core,
+                        );
+                        (
+                            b.app_slot,
+                            b.app_icon_base,
+                            b.mag_gain,
+                            b.fixed_non_item_h + b.stacks_total_h,
+                            b.avail_apps_h,
+                            b.dividers,
+                        )
+                    } else {
+                        let b = compute_horizontal_dock_widgets_budget_with_core(
+                            stack_count,
+                            item_count,
+                            max_dock_len,
+                            cfg.dock_height,
+                            cfg.dock_stats_enabled,
+                            flags,
+                            core,
+                        );
+                        (
+                            b.app_slot,
+                            b.app_icon_base,
+                            b.mag_gain,
+                            b.fixed_w,
+                            b.avail_apps_w,
+                            b.dividers,
+                        )
+                    };
+
+                let leading = compute_app_strip_leading_offset(vertical, core, dividers);
+                let rest_dock = compute_dock_capsule_rect(
+                    pos,
+                    host_w,
+                    host_h,
+                    fixed_len + item_count as f32 * base_slot,
+                    cfg.dock_height,
+                    cfg.dock_bottom_gap,
+                    0.0,
+                );
+                let rest_start = (if vertical {
+                    rest_dock.top
+                } else {
+                    rest_dock.left
+                }) + leading;
+
+                // Test cursor around slot boundaries (+/- 0.5 DIP) on interior & rightmost edges
+                let boundary_indices = [1usize, item_count / 2, item_count - 1];
+                for boundary_idx in boundary_indices {
+                    for delta in [-0.5_f32, 0.5_f32] {
+                        let cursor_axis = rest_start + boundary_idx as f32 * base_slot + delta;
+                        let mouse_pos = if vertical {
+                            ((rest_dock.left + rest_dock.right) * 0.5, cursor_axis)
+                        } else {
+                            (cursor_axis, (rest_dock.top + rest_dock.bottom) * 0.5)
+                        };
+
+                        let mut springs = vec![Spring::dock_fisheye(1.0); item_count];
+                        let mut dock_rect = rest_dock;
+                        let mut actual_start = rest_start;
+                        let mut actual_end = rest_start + item_count as f32 * base_slot;
+                        let mut active_slots = vec![base_slot; item_count];
+
+                        for _ in 0..120 {
+                            let (r_start, b_start, b_end, slot, sigma) =
+                                resolve_dock_fisheye_params(
+                                    pos,
+                                    dock_rect,
+                                    Some(rest_start),
+                                    Some(actual_start),
+                                    Some(actual_end),
+                                    base_slot,
+                                    item_count,
+                                    stack_count,
+                                    false,
+                                    &cfg,
+                                );
+                            update_app_fisheye_springs_with_band(
+                                pos,
+                                dock_rect,
+                                r_start,
+                                b_start,
+                                b_end,
+                                slot,
+                                sigma,
+                                Some(mouse_pos),
+                                false,
+                                false,
+                                &cfg,
+                                1.0 / 60.0,
+                                &mut springs,
+                            );
+                            let (slots, apps_total_len) = compute_active_app_slots(
+                                item_count,
+                                base_slot,
+                                mag_gain,
+                                avail_apps_len,
+                                &springs,
+                            );
+                            dock_rect = compute_dock_capsule_rect(
+                                pos,
+                                host_w,
+                                host_h,
+                                fixed_len + apps_total_len,
+                                cfg.dock_height,
+                                cfg.dock_bottom_gap,
+                                0.0,
+                            );
+                            actual_start = (if vertical {
+                                dock_rect.top
+                            } else {
+                                dock_rect.left
+                            }) + leading;
+                            actual_end = actual_start + apps_total_len;
+                            active_slots = slots;
+                        }
+
+                        // Exercise both steady-state (launch_scale = 1.0) and transient launch surge
+                        // (launch_scale = 1.08, lift = 16.0) on the hovered slot
+                        let hovered_idx = if delta < 0.0 {
+                            boundary_idx - 1
+                        } else {
+                            boundary_idx
+                        };
+                        let cross_mid = if vertical {
+                            dock_rect.left + cfg.dock_height * 0.5
+                        } else {
+                            dock_rect.top + cfg.dock_height * 0.5
+                        };
+
+                        for (launch_scale_surge, launch_lift_surge) in
+                            [(1.0_f32, 0.0_f32), (1.08_f32, 16.0_f32)]
+                        {
+                            let mut cursor = actual_start;
+                            let mut prev_trailing: Option<f32> = None;
+                            let mut max_overlap = 0.0_f32;
+
+                            for i in 0..item_count {
+                                let slot_len = active_slots[i];
+                                let sc = springs[i].value;
+                                let (l_scale, l_lift) = if i == hovered_idx {
+                                    (launch_scale_surge, launch_lift_surge)
+                                } else {
+                                    (1.0, 0.0)
+                                };
+                                let geom = compute_app_icon_geometry(
+                                    pos,
+                                    dock_rect,
+                                    cursor,
+                                    slot_len,
+                                    cross_mid,
+                                    icon_base,
+                                    sc,
+                                    l_scale,
+                                    l_lift,
+                                );
+
+                                let (bmp_start, bmp_end, fb_start, fb_end) = if vertical {
+                                    (
+                                        geom.bitmap_rect.top,
+                                        geom.bitmap_rect.bottom,
+                                        geom.fallback_rect.top,
+                                        geom.fallback_rect.bottom,
+                                    )
+                                } else {
+                                    (
+                                        geom.bitmap_rect.left,
+                                        geom.bitmap_rect.right,
+                                        geom.fallback_rect.left,
+                                        geom.fallback_rect.right,
+                                    )
+                                };
+
+                                // 1. Bitmap & fallback centered in slot and strictly within [cursor, cursor + slot_len]
+                                let slot_center = cursor + slot_len * 0.5;
+                                assert!(
+                                    ((bmp_start + bmp_end) * 0.5 - slot_center).abs() < 1e-3,
+                                    "{label} {pos:?} idx {i}: bitmap must stay centered in hit slot"
+                                );
+                                assert!(
+                                    bmp_start >= cursor - 1e-3 && bmp_end <= cursor + slot_len + 1e-3,
+                                    "{label} {pos:?} idx {i} (launch={l_scale}): bitmap [{bmp_start:.2}, {bmp_end:.2}] exceeded slot [{cursor:.2}, {:.2}]",
+                                    cursor + slot_len
+                                );
+                                assert!(
+                                    fb_start >= cursor - 1e-3 && fb_end <= cursor + slot_len + 1e-3,
+                                    "{label} {pos:?} idx {i}: fallback exceeded slot"
+                                );
+
+                                // 2. Adjacent bitmap overlap must be 0
+                                if let Some(prev_end) = prev_trailing {
+                                    let overlap = (prev_end - bmp_start).max(0.0);
+                                    max_overlap = max_overlap.max(overlap);
+                                }
+                                prev_trailing = Some(bmp_end);
+
+                                // 3. Cross-axis inward lift preserved for magnified/launching icon
+                                if i == hovered_idx {
+                                    let expected_lift = (sc - 1.0)
+                                        * (if vertical { 18.0 } else { 20.0 })
+                                        + l_lift;
+                                    let actual_cross_center = if vertical {
+                                        (geom.bitmap_rect.left + geom.bitmap_rect.right) * 0.5
+                                    } else {
+                                        (geom.bitmap_rect.top + geom.bitmap_rect.bottom) * 0.5
+                                    };
+                                    let rest_cross_center = if vertical {
+                                        geom.slot_cx
+                                    } else {
+                                        geom.slot_cy
+                                    };
+                                    let (exp_dx, exp_dy) = inward_lift_offset(pos, expected_lift);
+                                    let exp_shift = if vertical { exp_dx } else { exp_dy };
+                                    assert!(
+                                        ((actual_cross_center - rest_cross_center) - exp_shift).abs()
+                                            < 1e-3,
+                                        "{label} {pos:?} idx {i}: inward lift must be preserved"
+                                    );
+                                    // Tooltip protrusion stays tied to final bitmap geometry
+                                    let expected_protrusion = match pos {
+                                        DockPosition::Bottom => {
+                                            (dock_rect.top - geom.bitmap_rect.top).max(0.0)
+                                        }
+                                        DockPosition::Top => {
+                                            (geom.bitmap_rect.bottom - dock_rect.bottom).max(0.0)
+                                        }
+                                        DockPosition::Left => {
+                                            (geom.bitmap_rect.right - dock_rect.right).max(0.0)
+                                        }
+                                        DockPosition::Right => {
+                                            (dock_rect.left - geom.bitmap_rect.left).max(0.0)
+                                        }
+                                    };
+                                    assert!(
+                                        (geom.tooltip_protrusion - expected_protrusion).abs()
+                                            < 1e-4
+                                    );
+
+                                    // 4. Ample-space control: natural magnified size preserved when it fits
+                                    if expect_full_natural_growth && l_scale == 1.0 {
+                                        let natural = icon_base * sc;
+                                        let actual_size =
+                                            geom.bitmap_rect.right - geom.bitmap_rect.left;
+                                        assert!(
+                                            natural <= slot_len + 1e-3,
+                                            "{label} {pos:?}: ample-space slot ({slot_len}) should fit natural magnified size ({natural})"
+                                        );
+                                        assert!(
+                                            (actual_size - natural).abs() < 1e-3,
+                                            "{label} {pos:?}: ample-space icon must not shrink needlessly (got {actual_size}, expected {natural})"
+                                        );
+                                    }
+                                }
+
+                                cursor += slot_len;
+                            }
+
+                            assert!(
+                                max_overlap <= 1e-5,
+                                "{label} {pos:?} boundary={boundary_idx} delta={delta} launch={launch_scale_surge}: adjacent bitmap overlap was {max_overlap:.4} DIP"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

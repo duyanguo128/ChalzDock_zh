@@ -10,15 +10,7 @@ pub enum SpotlightHotkey {
     CtrlSpace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemePreset {
-    #[default]
-    SmokedObsidian,
-    LiquidGlass,
-}
-
-/// 界面语言:跟随系统(默认)、中文、英文。
+/// 界面语言：跟随系统（默认）、中文、英文。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AppLang {
@@ -29,6 +21,16 @@ pub enum AppLang {
 }
 
 impl AppLang {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Zh, Self::En];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Zh => "中文",
+            Self::En => "English",
+        }
+    }
+
     pub fn resolve(self) -> crate::i18n::Lang {
         match self {
             Self::Auto => crate::i18n::Lang::detect_system(),
@@ -47,11 +49,9 @@ pub enum HourFormat {
     H12,
 }
 
-    #[allow(dead_code)]
-    impl HourFormat {
+impl HourFormat {
     pub const ALL: [Self; 3] = [Self::Auto, Self::H24, Self::H12];
 
-    /// Resolve to `use_24h`. `system_24h` comes from the OS regional settings.
     pub fn resolve_24h(self, system_24h: bool) -> bool {
         match self {
             Self::Auto => system_24h,
@@ -65,6 +65,168 @@ pub enum HourFormat {
             Self::Auto => "Auto",
             Self::H24 => "24-hour",
             Self::H12 => "12-hour",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    SmokedObsidian,
+    LiquidGlass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickerFont {
+    #[default]
+    CleanSans,
+    Mono,
+    Editorial,
+    DotMatrix,
+}
+
+impl TickerFont {
+    pub const ALL: [Self; 4] = [
+        Self::CleanSans,
+        Self::Mono,
+        Self::Editorial,
+        Self::DotMatrix,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CleanSans => "Clean Sans",
+            Self::Mono => "Mono",
+            Self::Editorial => "Editorial",
+            Self::DotMatrix => "Dot Matrix",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickerMotion {
+    #[default]
+    Marquee,
+    Static,
+}
+
+impl TickerMotion {
+    pub const ALL: [Self; 2] = [Self::Marquee, Self::Static];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Marquee => "Marquee",
+            Self::Static => "Static",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickerIcon {
+    None,
+    #[default]
+    Target,
+    Headphones,
+    Coffee,
+    Flame,
+    Code,
+    Phone,
+    Moon,
+    Bolt,
+    BellOff,
+}
+
+impl TickerIcon {
+    pub const ALL: [Self; 10] = [
+        Self::None,
+        Self::Target,
+        Self::Headphones,
+        Self::Coffee,
+        Self::Flame,
+        Self::Code,
+        Self::Phone,
+        Self::Moon,
+        Self::Bolt,
+        Self::BellOff,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Target => "Target",
+            Self::Headphones => "Headphones",
+            Self::Coffee => "Coffee",
+            Self::Flame => "Flame",
+            Self::Code => "Code",
+            Self::Phone => "Phone",
+            Self::Moon => "Moon",
+            Self::Bolt => "Bolt",
+            Self::BellOff => "Bell Off",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TickerAccent {
+    #[default]
+    Platinum,
+    Amber,
+    Emerald,
+    Rose,
+    Sky,
+}
+
+impl TickerAccent {
+    pub const ALL: [Self; 5] = [
+        Self::Platinum,
+        Self::Amber,
+        Self::Emerald,
+        Self::Rose,
+        Self::Sky,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Platinum => "Platinum",
+            Self::Amber => "Amber",
+            Self::Emerald => "Emerald",
+            Self::Rose => "Rose",
+            Self::Sky => "Sky",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandVisibilityMode {
+    #[default]
+    FollowDock,
+    AlwaysVisible,
+    AutoHide,
+    ActivityOnly,
+}
+
+impl IslandVisibilityMode {
+    pub const ALL: [Self; 4] = [
+        Self::FollowDock,
+        Self::AlwaysVisible,
+        Self::AutoHide,
+        Self::ActivityOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FollowDock => "Follow Dock",
+            Self::AlwaysVisible => "Always",
+            Self::AutoHide => "Auto-Hide",
+            Self::ActivityOnly => "Activity",
         }
     }
 }
@@ -360,7 +522,7 @@ fn default_dock_stacks() -> Vec<DockStackConfig> {
         if downloads.is_dir() {
             return vec![DockStackConfig {
                 id: "stack:downloads".to_string(),
-                name: crate::tr!("Downloads").to_string(),
+                name: "Downloads".to_string(),
                 path: downloads.to_string_lossy().to_string(),
                 icon: StackIcon::Auto,
                 color: StackColor::Auto,
@@ -411,12 +573,15 @@ const fn default_island_hover_hide_delay_ms() -> u32 {
     450
 }
 
-const fn default_island_expand_hide_delay_ms() -> u32 {
-    2500
+const fn default_ticker_default_mins() -> u32 {
+    15
 }
 
-fn default_timer_alarm_sound() -> String {
-    "chime".to_string()
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartPinnedApp {
+    pub id: String,
+    pub name: String,
+    pub target: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,6 +595,10 @@ pub struct AppConfig {
     pub dock_opacity: f32,
     #[serde(default)]
     pub dock_position: DockPosition,
+    #[serde(default)]
+    pub dock_follow_cursor: bool,
+    #[serde(default = "default_true")]
+    pub dock_badges_enabled: bool,
     pub magnification_enabled: bool,
     #[serde(default = "default_liquid_lens_enabled")]
     pub liquid_lens_enabled: bool,
@@ -439,20 +608,28 @@ pub struct AppConfig {
     pub dynamic_island_hide_in_fullscreen: bool,
     pub dynamic_island_opacity: f32,
     pub dynamic_island_scale: f32,
+    #[serde(default)]
+    pub island_visibility_mode: IslandVisibilityMode,
     #[serde(default = "default_island_hover_hide_delay_ms")]
     pub island_hover_hide_delay_ms: u32,
-    #[serde(default = "default_island_expand_hide_delay_ms")]
-    pub island_expand_hide_delay_ms: u32,
     #[serde(default)]
-    pub hour_format: HourFormat,
+    pub converter_output_dir: Option<String>,
     #[serde(default)]
-    pub island_offset_x: Option<i32>,
+    pub ticker_font: TickerFont,
     #[serde(default)]
-    pub island_offset_y: Option<i32>,
+    pub ticker_motion: TickerMotion,
+    #[serde(default)]
+    pub ticker_icon: TickerIcon,
+    #[serde(default)]
+    pub ticker_accent: TickerAccent,
+    #[serde(default = "default_ticker_default_mins")]
+    pub ticker_default_mins: u32,
     pub island_notifications_enabled: bool,
     pub island_suppress_native_toasts: bool,
     #[serde(default)]
     pub dnd_enabled: bool,
+    #[serde(default)]
+    pub sync_display_brightness: bool,
     pub intercept_win_key: bool,
     pub intercept_win_r: bool,
     #[serde(default = "default_true")]
@@ -481,20 +658,44 @@ pub struct AppConfig {
     pub widget_shelf: WidgetPlacement,
     #[serde(default)]
     pub widget_awake: WidgetPlacement,
-    #[serde(default)]
-    pub widget_memo: WidgetPlacement,
-    #[serde(default)]
-    pub widget_search: WidgetPlacement,
-    #[serde(default)]
-    pub widget_stock: WidgetPlacement,
     #[serde(default = "default_true")]
     pub dock_stats_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_start_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_search_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_audio_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_clock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_tray_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_recycle_bin_enabled: bool,
     #[serde(default)]
     pub dock_battery_enabled: bool,
     #[serde(default)]
     pub dock_quick_tools_enabled: bool,
     #[serde(default)]
     pub dock_dnd_enabled: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_stats: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_screentime: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_converter: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_alerts: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_search: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_ticker: bool,
+    #[serde(default = "default_true")]
+    pub island_mod_battery: bool,
+    #[serde(default)]
+    pub start_pinned_apps: Vec<StartPinnedApp>,
+    #[serde(default)]
+    pub start_unpinned_apps: Vec<String>,
     #[serde(default = "default_true")]
     pub global_shortcuts_enabled: bool,
     pub spotlight_hotkey: SpotlightHotkey,
@@ -514,8 +715,31 @@ pub struct AppConfig {
     pub launch_animation_enabled: bool,
     #[serde(default = "default_true")]
     pub window_preview_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dock_click_expose_enabled: bool,
+    #[serde(default)]
+    pub weather_location: Option<SavedWeatherLocation>,
+    #[serde(default)]
+    pub weather_use_fahrenheit: bool,
+    #[serde(default = "default_true")]
+    pub screen_time_enabled: bool,
+    #[serde(default = "default_dock_stacks")]
+    pub dock_stacks: Vec<DockStackConfig>,
+    // --- 汉化版自定义配置 ---
     #[serde(default)]
     pub language: AppLang,
+    #[serde(default)]
+    pub hour_format: HourFormat,
+    #[serde(default = "default_island_expand_hide_delay_ms")]
+    pub island_expand_hide_delay_ms: u32,
+    #[serde(default)]
+    pub island_offset_x: Option<i32>,
+    #[serde(default)]
+    pub island_offset_y: Option<i32>,
+    #[serde(default)]
+    pub widget_memo: WidgetPlacement,
+    #[serde(default)]
+    pub widget_stock: WidgetPlacement,
     #[serde(default = "default_true")]
     pub timer_alarm_enabled: bool,
     #[serde(default = "default_true")]
@@ -523,13 +747,17 @@ pub struct AppConfig {
     #[serde(default = "default_timer_alarm_sound")]
     pub timer_alarm_sound: String,
     #[serde(default)]
-    pub weather_location: Option<SavedWeatherLocation>,
-    #[serde(default)]
     pub light_player_path: Option<String>,
     #[serde(default)]
     pub music_library_dir: Option<String>,
-    #[serde(default = "default_dock_stacks")]
-    pub dock_stacks: Vec<DockStackConfig>,
+}
+
+fn default_island_expand_hide_delay_ms() -> u32 {
+    2500
+}
+
+fn default_timer_alarm_sound() -> String {
+    "chime".to_string()
 }
 
 impl Default for AppConfig {
@@ -542,6 +770,8 @@ impl Default for AppConfig {
             dock_bottom_gap: 8.0,
             dock_opacity: 0.76,
             dock_position: DockPosition::Bottom,
+            dock_follow_cursor: false,
+            dock_badges_enabled: true,
             magnification_enabled: true,
             liquid_lens_enabled: true,
             auto_check_updates: true,
@@ -550,14 +780,18 @@ impl Default for AppConfig {
             dynamic_island_hide_in_fullscreen: true,
             dynamic_island_opacity: 0.84,
             dynamic_island_scale: 1.0,
+            island_visibility_mode: IslandVisibilityMode::FollowDock,
             island_hover_hide_delay_ms: 450,
-            island_expand_hide_delay_ms: 2500,
-            hour_format: HourFormat::Auto,
-            island_offset_x: None,
-            island_offset_y: None,
+            converter_output_dir: None,
+            ticker_font: TickerFont::default(),
+            ticker_motion: TickerMotion::default(),
+            ticker_icon: TickerIcon::default(),
+            ticker_accent: TickerAccent::default(),
+            ticker_default_mins: default_ticker_default_mins(),
             island_notifications_enabled: true,
             island_suppress_native_toasts: true,
             dnd_enabled: false,
+            sync_display_brightness: false,
             intercept_win_key: true,
             intercept_win_r: true,
             intercept_win_a: true,
@@ -573,13 +807,25 @@ impl Default for AppConfig {
             widget_timer: WidgetPlacement::Island,
             widget_shelf: WidgetPlacement::Island,
             widget_awake: WidgetPlacement::Island,
-            widget_memo: WidgetPlacement::Island,
-            widget_search: WidgetPlacement::Island,
-            widget_stock: WidgetPlacement::Island,
             dock_stats_enabled: true,
+            dock_start_enabled: true,
+            dock_search_enabled: true,
+            dock_audio_enabled: true,
+            dock_clock_enabled: true,
+            dock_tray_enabled: true,
+            dock_recycle_bin_enabled: true,
             dock_battery_enabled: false,
             dock_quick_tools_enabled: false,
             dock_dnd_enabled: false,
+            island_mod_stats: true,
+            island_mod_screentime: true,
+            island_mod_converter: true,
+            island_mod_alerts: true,
+            island_mod_search: true,
+            island_mod_ticker: true,
+            island_mod_battery: true,
+            start_pinned_apps: Vec::new(),
+            start_unpinned_apps: Vec::new(),
             global_shortcuts_enabled: true,
             spotlight_hotkey: SpotlightHotkey::AltSpace,
             theme: ThemePreset::SmokedObsidian,
@@ -590,14 +836,23 @@ impl Default for AppConfig {
             glass_live_refraction: false,
             launch_animation_enabled: true,
             window_preview_enabled: true,
+            dock_click_expose_enabled: true,
+            weather_location: None,
+            weather_use_fahrenheit: false,
+            screen_time_enabled: true,
+            dock_stacks: default_dock_stacks(),
             language: AppLang::Auto,
+            hour_format: HourFormat::Auto,
+            island_expand_hide_delay_ms: default_island_expand_hide_delay_ms(),
+            island_offset_x: None,
+            island_offset_y: None,
+            widget_memo: WidgetPlacement::Island,
+            widget_stock: WidgetPlacement::Island,
             timer_alarm_enabled: true,
             timer_alarm_flash: true,
             timer_alarm_sound: default_timer_alarm_sound(),
-            weather_location: None,
             light_player_path: None,
-            music_library_dir: Some(r"C:\Users\Administrator\Music".to_string()),
-            dock_stacks: default_dock_stacks(),
+            music_library_dir: None,
         }
     }
 }
@@ -663,6 +918,7 @@ impl AppConfig {
         );
         self.island_hover_hide_delay_ms = self.island_hover_hide_delay_ms.clamp(0, 1500);
         self.island_expand_hide_delay_ms = self.island_expand_hide_delay_ms.clamp(0, 8000);
+        self.ticker_default_mins = self.ticker_default_mins.clamp(1, 240);
         self.glass_tint = clamp_finite(self.glass_tint, defaults.glass_tint, 0.50, 1.35);
         self.glass_refraction =
             clamp_finite(self.glass_refraction, defaults.glass_refraction, 0.0, 2.0);
@@ -745,16 +1001,44 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        self.save_to(&Self::config_path());
+        let _ = self.try_save();
+    }
+
+    pub fn try_save(&self) -> std::io::Result<()> {
+        self.try_save_to(&Self::config_path())
+    }
+
+    pub fn try_save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        if path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::IsADirectory,
+                "config path is a directory",
+            ));
+        }
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "config path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+        fs::write(&tmp, json)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn save_to(&self, path: &std::path::Path) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
-        }
+        let _ = self.try_save_to(path);
     }
 }
 
@@ -768,6 +1052,88 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_configs_get_converter_and_ticker_defaults() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        for cfg in [legacy, AppConfig::default()] {
+            assert_eq!(cfg.converter_output_dir, None);
+            assert_eq!(cfg.ticker_font, TickerFont::CleanSans);
+            assert_eq!(cfg.ticker_motion, TickerMotion::Marquee);
+            assert_eq!(cfg.ticker_icon, TickerIcon::Target);
+            assert_eq!(cfg.ticker_accent, TickerAccent::Platinum);
+            assert_eq!(cfg.ticker_default_mins, 15);
+        }
+    }
+
+    #[test]
+    fn converter_and_ticker_preferences_round_trip() {
+        let cfg = AppConfig {
+            converter_output_dir: Some(r"D:\Exports".into()),
+            ticker_font: TickerFont::DotMatrix,
+            ticker_motion: TickerMotion::Static,
+            ticker_icon: TickerIcon::BellOff,
+            ticker_accent: TickerAccent::Sky,
+            ticker_default_mins: 37,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["ticker_font"], "dot_matrix");
+        assert_eq!(json["ticker_motion"], "static");
+        assert_eq!(json["ticker_icon"], "bell_off");
+        assert_eq!(json["ticker_accent"], "sky");
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.converter_output_dir, cfg.converter_output_dir);
+        assert_eq!(restored.ticker_font, cfg.ticker_font);
+        assert_eq!(restored.ticker_motion, cfg.ticker_motion);
+        assert_eq!(restored.ticker_icon, cfg.ticker_icon);
+        assert_eq!(restored.ticker_accent, cfg.ticker_accent);
+        assert_eq!(restored.ticker_default_mins, 37);
+    }
+
+    #[test]
+    fn ticker_icons_and_accents_have_labels_and_round_trip() {
+        for icon in TickerIcon::ALL {
+            assert!(!icon.label().is_empty());
+            let json = serde_json::to_string(&icon).unwrap();
+            assert_eq!(serde_json::from_str::<TickerIcon>(&json).unwrap(), icon);
+        }
+        for accent in TickerAccent::ALL {
+            assert!(!accent.label().is_empty());
+            let json = serde_json::to_string(&accent).unwrap();
+            assert_eq!(serde_json::from_str::<TickerAccent>(&json).unwrap(), accent);
+        }
+    }
+
+    #[test]
+    fn ticker_duration_is_clamped_to_four_hours() {
+        for (mins, expected) in [(0, 1), (1, 1), (120, 120), (240, 240), (999, 240)] {
+            let mut cfg = AppConfig {
+                ticker_default_mins: mins,
+                ..Default::default()
+            };
+            cfg.clamp_in_place();
+            assert_eq!(cfg.ticker_default_mins, expected);
+        }
+    }
+
+    #[test]
+    fn weather_units_and_screen_time_default_on_legacy_json_and_round_trip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        for config in [legacy, AppConfig::default()] {
+            assert!(!config.weather_use_fahrenheit);
+            assert!(config.screen_time_enabled);
+        }
+        let custom = AppConfig {
+            weather_use_fahrenheit: true,
+            screen_time_enabled: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(restored.weather_use_fahrenheit);
+        assert!(!restored.screen_time_enabled);
+    }
 
     #[test]
     fn legacy_json_defaults_keyboard_shortcuts() {
@@ -854,9 +1220,6 @@ mod tests {
         assert_eq!(legacy.widget_timer, WidgetPlacement::Island);
         assert_eq!(legacy.widget_shelf, WidgetPlacement::Island);
         assert_eq!(legacy.widget_awake, WidgetPlacement::Island);
-        assert_eq!(legacy.widget_memo, WidgetPlacement::Island);
-        assert_eq!(legacy.widget_search, WidgetPlacement::Island);
-        assert_eq!(legacy.widget_stock, WidgetPlacement::Island);
         assert!(legacy.dock_stats_enabled);
         assert!(!legacy.dock_battery_enabled);
         assert!(!legacy.dock_quick_tools_enabled);
@@ -878,9 +1241,6 @@ mod tests {
             widget_timer: WidgetPlacement::Dock,
             widget_shelf: WidgetPlacement::Both,
             widget_awake: WidgetPlacement::Dock,
-            widget_memo: WidgetPlacement::Both,
-            widget_search: WidgetPlacement::Off,
-            widget_stock: WidgetPlacement::Both,
             dock_stats_enabled: false,
             dock_battery_enabled: true,
             dock_quick_tools_enabled: true,
@@ -894,9 +1254,6 @@ mod tests {
         assert_eq!(json["widget_timer"], "dock");
         assert_eq!(json["widget_shelf"], "both");
         assert_eq!(json["widget_awake"], "dock");
-        assert_eq!(json["widget_memo"], "both");
-        assert_eq!(json["widget_search"], "off");
-        assert_eq!(json["widget_stock"], "both");
         assert_eq!(json["dock_stats_enabled"], false);
         assert_eq!(json["dock_battery_enabled"], true);
         assert_eq!(json["dock_quick_tools_enabled"], true);
@@ -908,7 +1265,6 @@ mod tests {
         assert_eq!(restored.widget_timer, WidgetPlacement::Dock);
         assert_eq!(restored.widget_shelf, WidgetPlacement::Both);
         assert_eq!(restored.widget_awake, WidgetPlacement::Dock);
-        assert_eq!(restored.widget_stock, WidgetPlacement::Both);
         assert!(!restored.dock_stats_enabled);
         assert!(restored.dock_battery_enabled);
         assert!(restored.dock_quick_tools_enabled);
@@ -985,6 +1341,38 @@ mod tests {
         assert!(config.island_notifications_enabled);
         assert!(config.island_suppress_native_toasts);
         assert!(!config.dynamic_island_enabled);
+    }
+
+    #[test]
+    fn dock_follow_and_badges_default_on_legacy_load_and_reset_and_round_trip() {
+        let mut config: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(!config.dock_follow_cursor);
+        assert!(config.dock_badges_enabled);
+
+        config.dock_follow_cursor = true;
+        config.dock_badges_enabled = false;
+        let json = serde_json::to_value(config).unwrap();
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(restored.dock_follow_cursor);
+        assert!(!restored.dock_badges_enabled);
+
+        // SettingsAction::ResetDefaults replaces the entire config with this value.
+        let defaults = AppConfig::default();
+        assert!(!defaults.dock_follow_cursor);
+        assert!(defaults.dock_badges_enabled);
+    }
+
+    #[test]
+    fn display_brightness_sync_defaults_off_and_round_trips_enabled() {
+        assert!(!AppConfig::default().sync_display_brightness);
+        let mut config: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(!config.sync_display_brightness);
+
+        config.sync_display_brightness = true;
+        let json = serde_json::to_value(config).unwrap();
+        assert_eq!(json["sync_display_brightness"], true);
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(restored.sync_display_brightness);
     }
 
     #[test]
@@ -1450,6 +1838,160 @@ mod tests {
         assert_eq!(overcrowded.dock_stacks[3].id, "s4");
         assert_eq!(overcrowded.dock_stacks[0].custom_icon_path, None);
         assert_eq!(restored.clamped().dock_stacks, stacks);
+    }
+
+    #[test]
+    fn island_visibility_mode_defaults_round_trip_and_legacy_json() {
+        assert_eq!(
+            AppConfig::default().island_visibility_mode,
+            IslandVisibilityMode::FollowDock
+        );
+
+        let labels: Vec<&str> = IslandVisibilityMode::ALL
+            .into_iter()
+            .map(IslandVisibilityMode::label)
+            .collect();
+        assert_eq!(labels, vec!["Follow Dock", "Always", "Auto-Hide", "Activity"]);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":50}"#).unwrap();
+        assert_eq!(legacy.island_visibility_mode, IslandVisibilityMode::FollowDock);
+
+        let expected_wire = [
+            (IslandVisibilityMode::FollowDock, "follow_dock"),
+            (IslandVisibilityMode::AlwaysVisible, "always_visible"),
+            (IslandVisibilityMode::AutoHide, "auto_hide"),
+            (IslandVisibilityMode::ActivityOnly, "activity_only"),
+        ];
+        for (mode, wire) in expected_wire {
+            let cfg = AppConfig {
+                island_visibility_mode: mode,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["island_visibility_mode"], wire);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.island_visibility_mode, mode);
+        }
+    }
+
+    #[test]
+    fn dock_click_expose_defaults_true_on_legacy_json_and_round_trips() {
+        assert!(AppConfig::default().dock_click_expose_enabled);
+
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":52}"#).unwrap();
+        assert!(legacy.dock_click_expose_enabled);
+
+        for enabled in [false, true] {
+            let cfg = AppConfig {
+                dock_click_expose_enabled: enabled,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["dock_click_expose_enabled"], enabled);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.dock_click_expose_enabled, enabled);
+        }
+    }
+
+    #[test]
+    fn dock_elements_and_island_modules_default_true_on_legacy_json_and_round_trip() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"dock_height":48}"#).unwrap();
+        assert!(legacy.dock_start_enabled);
+        assert!(legacy.dock_search_enabled);
+        assert!(legacy.dock_audio_enabled);
+        assert!(legacy.dock_clock_enabled);
+        assert!(legacy.dock_tray_enabled);
+        assert!(legacy.dock_recycle_bin_enabled);
+        assert!(legacy.island_mod_stats);
+        assert!(legacy.island_mod_screentime);
+        assert!(legacy.island_mod_converter);
+        assert!(legacy.island_mod_alerts);
+        assert!(legacy.island_mod_search);
+        assert!(legacy.island_mod_ticker);
+        assert!(legacy.island_mod_battery);
+        assert!(legacy.start_pinned_apps.is_empty());
+        assert!(legacy.start_unpinned_apps.is_empty());
+
+        let custom = AppConfig {
+            dock_start_enabled: false,
+            dock_search_enabled: false,
+            dock_audio_enabled: false,
+            dock_clock_enabled: false,
+            dock_tray_enabled: false,
+            dock_recycle_bin_enabled: false,
+            island_mod_stats: false,
+            island_mod_screentime: false,
+            island_mod_converter: false,
+            island_mod_alerts: false,
+            island_mod_search: false,
+            island_mod_ticker: false,
+            island_mod_battery: false,
+            start_pinned_apps: vec![StartPinnedApp {
+                id: "notepad".into(),
+                name: "Notepad".into(),
+                target: r"C:\Windows\notepad.exe".into(),
+            }],
+            start_unpinned_apps: vec!["edge".into()],
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_value(&custom).unwrap();
+        let restored: AppConfig = serde_json::from_value(json).unwrap();
+        assert!(!restored.dock_start_enabled);
+        assert!(!restored.dock_search_enabled);
+        assert!(!restored.dock_audio_enabled);
+        assert!(!restored.dock_clock_enabled);
+        assert!(!restored.dock_tray_enabled);
+        assert!(!restored.dock_recycle_bin_enabled);
+        assert!(!restored.island_mod_stats);
+        assert!(!restored.island_mod_screentime);
+        assert!(!restored.island_mod_converter);
+        assert!(!restored.island_mod_alerts);
+        assert!(!restored.island_mod_search);
+        assert!(!restored.island_mod_ticker);
+        assert!(!restored.island_mod_battery);
+        assert_eq!(restored.start_pinned_apps, custom.start_pinned_apps);
+        assert_eq!(restored.start_unpinned_apps, custom.start_unpinned_apps);
+    }
+
+    #[test]
+    fn try_save_to_preserves_existing_config_on_unwritable_temp_path() {
+        let root = std::env::temp_dir().join(format!(
+            "chalzdock_cfg_save_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Valid save writes atomically and round-trips cleanly
+        let good_path = root.join("config.json");
+        let original = AppConfig {
+            dock_height: 54.0,
+            ..AppConfig::default()
+        };
+        original.try_save_to(&good_path).unwrap();
+        let before_raw = std::fs::read_to_string(&good_path).unwrap();
+        assert!(before_raw.contains("54.0"));
+
+        // Target path pointing at an existing directory fails cleanly with Err
+        let dir_as_file = root.join("blocked_dir");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        let mutated = AppConfig {
+            dock_height: 60.0,
+            ..AppConfig::default()
+        };
+        assert!(mutated.try_save_to(&dir_as_file).is_err());
+
+        // File-as-parent path (cannot create parent directory) also fails with Err
+        let blocker_file = root.join("not_a_dir");
+        std::fs::write(&blocker_file, b"lock").unwrap();
+        let impossible_child = blocker_file.join("config.json");
+        assert!(mutated.try_save_to(&impossible_child).is_err());
+
+        // Previous good config file remains untouched and readable
+        let after_raw = std::fs::read_to_string(&good_path).unwrap();
+        assert_eq!(after_raw, before_raw);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn layout_values(config: &AppConfig) -> [f32; 7] {

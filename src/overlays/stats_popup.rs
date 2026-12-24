@@ -5,10 +5,9 @@ use crate::gfx::dcomp::{
 };
 use crate::gfx::spring::Spring;
 use crate::sys::power::BatteryHealth;
-use crate::sys::stats::{sample_top_processes, ProcessMemoryRow, SystemSnapshot};
+use crate::sys::stats::{ProcessMemoryRow, SystemSnapshot};
 use crate::sys::storage::{format_bytes, CacheCategory, StorageSnapshot};
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -25,9 +24,6 @@ use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 pub const STATS_W: u32 = 376;
 pub const STATS_H: u32 = 520;
-
-/// 图标绘制回调签名:(视图, x, y, RGBA 颜色)。
-type IconDrawFn = fn(&StatsPopupView, f32, f32, (f32, f32, f32, f32));
 
 const SHELL_PAD_X: f32 = 16.0;
 #[cfg(test)]
@@ -182,6 +178,16 @@ fn glass_tabs_lens_geometry(seg_bg: D2D_RECT_F, tab_lens_x: &Spring) -> (D2D_REC
     (lens_rect, in_flight)
 }
 
+/// Shared split-button divider X and `(left_rect, right_rect)` for `GlassButtonGroup`.
+fn split_button_bounds(rect: D2D_RECT_F, ratio: f32) -> (f32, D2D_RECT_F, D2D_RECT_F) {
+    let w = (rect.right - rect.left).max(0.0);
+    let h = (rect.bottom - rect.top).max(0.0);
+    let split_x = (rect.left + w * ratio.clamp(0.0, 1.0)).round();
+    let left_r = rect_f(rect.left, rect.top, (split_x - rect.left).max(0.0), h);
+    let right_r = rect_f(split_x, rect.top, (rect.right - split_x).max(0.0), h);
+    (split_x, left_r, right_r)
+}
+
 fn shell_corner_radius(cfg: &AppConfig) -> f32 {
     if cfg.acrylic_backdrop {
         12.0
@@ -230,8 +236,6 @@ pub struct StatsPopupView {
     pub h: f32,
     tab: StatsTab,
     top_procs: Vec<ProcessMemoryRow>,
-    last_proc_sample: Instant,
-    /// 待确认结束的进程(PID 列表, 名称)。首次点 × 进入此状态,确认后才真正结束。
     pending_kill: Option<(Vec<u32>, String)>,
     mouse_pos: Option<(f32, f32)>,
     pressed_action: Option<StatsAction>,
@@ -315,7 +319,6 @@ impl StatsPopupView {
             h: STATS_H as f32,
             tab: StatsTab::default(),
             top_procs: Vec::new(),
-            last_proc_sample: Instant::now() - Duration::from_secs(10),
             pending_kill: None,
             mouse_pos: None,
             pressed_action: None,
@@ -449,11 +452,8 @@ impl StatsPopupView {
         self.tab
     }
 
-    pub fn refresh_processes(&mut self, force: bool) {
-        if force || self.last_proc_sample.elapsed() >= Duration::from_secs(2) {
-            self.last_proc_sample = Instant::now();
-            self.top_procs = sample_top_processes(5);
-        }
+    pub fn set_processes(&mut self, procs: Vec<ProcessMemoryRow>) {
+        self.top_procs = procs;
     }
 
     pub fn step_animations(&mut self, dt: f32) -> bool {
@@ -533,7 +533,6 @@ impl StatsPopupView {
         let act = resolve_release_action(pressed, &self.hits, lx, ly);
         match act {
             Some(StatsAction::KillProcess(pids)) => match &self.pending_kill {
-                // 已在待确认状态且为同一进程:第二次点击才真正结束。
                 Some((cur_pids, _)) if cur_pids == &pids => {
                     self.pending_kill = None;
                     Some(StatsAction::KillProcess(pids))
@@ -557,7 +556,7 @@ impl StatsPopupView {
         }
     }
 
-    /// 真正结束进程后由主流程调用,清掉待确认状态。
+    /// 真正结束进程后由主流程调用，清掉待确认状态。
     pub fn clear_pending_kill(&mut self) {
         self.pending_kill = None;
     }
@@ -694,8 +693,8 @@ impl StatsPopupView {
     fn render_header(&mut self, cfg: &AppConfig, header: &HeaderLayout) {
         let tokens = ThemeTokens::from_config(cfg);
         let title_str = match self.tab {
-            StatsTab::Monitor => tr!("System Monitor"),
-            StatsTab::Storage => tr!("Storage"),
+            StatsTab::Monitor => "System Monitor",
+            StatsTab::Storage => "Storage",
         };
         self.surface.draw_text_themed(
             cfg,
@@ -742,8 +741,8 @@ impl StatsPopupView {
         }
 
         for (tab, pill, label) in [
-            (StatsTab::Monitor, header.tab_monitor, tr!("Monitor")),
-            (StatsTab::Storage, header.tab_storage, tr!("Storage")),
+            (StatsTab::Monitor, header.tab_monitor, "Monitor"),
+            (StatsTab::Storage, header.tab_storage, "Storage"),
         ] {
             let active = self.tab == tab;
             let hov = self.is_hovered(pill);
@@ -797,7 +796,7 @@ impl StatsPopupView {
         let ram_detail = if snap.ram_total_gb > 0.1 {
             format!("{:.1} / {:.1} GB", snap.ram_used_gb, snap.ram_total_gb)
         } else {
-            tr!("Memory").to_string()
+            "Memory".to_string()
         };
 
         self.draw_sparkline_card(
@@ -811,7 +810,7 @@ impl StatsPopupView {
         self.draw_memory_card(
             cfg,
             layout.mem_card,
-            tr!("MEMORY"),
+            "MEMORY",
             snap.ram_pct,
             &ram_detail,
             self.metric_hover[1].value,
@@ -831,7 +830,7 @@ impl StatsPopupView {
         // Row 3: Top Memory Plate (no duplicate uptime)
         self.draw_glass_plate(layout.proc_card, PLATE_RADIUS, 0.0);
         self.surface
-            .draw_text(tr!("Top Memory"), &self.fmt_lbl, layout.proc_title, INK_PRIMARY);
+            .draw_text("Top Memory", &self.fmt_lbl, layout.proc_title, INK_PRIMARY);
         self.surface.draw_line(
             layout.proc_card.left + 12.0,
             layout.proc_divider_y,
@@ -849,7 +848,7 @@ impl StatsPopupView {
             .max()
             .unwrap_or(1)
             .max(1);
-        let row_h = 30.0_f32;
+        let row_h = 35.0_f32;
         let card_inner_w = (layout.proc_card.right - layout.proc_card.left) - 24.0;
         for (i, proc) in self.top_procs.iter().take(5).enumerate() {
             let ry = layout.proc_rows_top + i as f32 * row_h;
@@ -871,7 +870,7 @@ impl StatsPopupView {
                 rect_f(
                     layout.proc_card.left + 12.0,
                     ry + 4.0,
-                    card_inner_w - 120.0,
+                    card_inner_w - 86.0,
                     18.0,
                 ),
                 if hov {
@@ -921,7 +920,7 @@ impl StatsPopupView {
                 .push((kill_btn, StatsAction::KillProcess(proc.pids.clone())));
 
             // Sleek 5px rounded glowing bar on translucent dark track
-            let bar_y = ry + 19.5;
+            let bar_y = ry + 24.5;
             let bar_x = layout.proc_card.left + 12.0;
             self.surface
                 .fill_rounded_rect(rect_f(bar_x, bar_y, card_inner_w, 5.0), 2.5, TRACK_DARK);
@@ -942,7 +941,7 @@ impl StatsPopupView {
                 .fill_rounded_rect(rect_f(bar_x, bar_y, fill_w, 5.0), 2.5, bar_col);
         }
 
-        // 结束进程二次确认条:首次点 × 后在此确认,防误删。
+        // 结束进程二次确认条：首次点 × 后在此确认，防误删。
         if let Some((pids, name)) = &self.pending_kill {
             let bar_r = rect_f(
                 layout.proc_card.left + 12.0,
@@ -970,7 +969,8 @@ impl StatsPopupView {
                     (1.0, 1.0, 1.0, 0.07)
                 },
             );
-            self.surface.draw_text(tr!("Cancel"), &self.fmt_sub, cancel_r, INK_SECONDARY);
+            self.surface
+                .draw_text(tr!("Cancel"), &self.fmt_sub, cancel_r, INK_SECONDARY);
             self.hits.push((cancel_r, StatsAction::CancelKill));
 
             let confirm_r = rect_f(bar_r.right - 48.0, bar_r.top + 3.0, 42.0, 18.0);
@@ -984,8 +984,14 @@ impl StatsPopupView {
                     (0.88, 0.24, 0.26, 0.78)
                 },
             );
-            self.surface.draw_text(tr!("End"), &self.fmt_sub, confirm_r, (1.0, 0.96, 0.96, 1.0));
-            self.hits.push((confirm_r, StatsAction::KillProcess(pids.clone())));
+            self.surface.draw_text(
+                tr!("End"),
+                &self.fmt_sub,
+                confirm_r,
+                (1.0, 0.96, 0.96, 1.0),
+            );
+            self.hits
+                .push((confirm_r, StatsAction::KillProcess(pids.clone())));
         }
 
         // Footer: Unified DarkGlass `GlassButtonGroup` ("Press & Swell") — Task Manager | Resource Monitor
@@ -1032,23 +1038,18 @@ impl StatsPopupView {
         let scaled_grp = rect_f(gcx - sw * 0.5, gcy - sh * 0.5, sw, sh);
         let scaled_rad = (btn_r * scale).clamp(0.0, sh * 0.5);
 
-        // Per-button subtle specular hover highlight inside unified GlassButtonGroup
+        // Per-third subtle specular hover highlight inside unified GlassButtonGroup
         if hov_t > 0.02 && grp_hov {
             let clipped = self.surface.push_rounded_clip(scaled_grp, scaled_rad);
-            let halves = [tm_r, rm_r, pq_r];
-            let hovs = [tm_hov, rm_hov, pq_hov];
-            for (r, &hover) in halves.iter().zip(hovs.iter()) {
+            for (r, hover) in [(tm_r, tm_hov), (rm_r, rm_hov), (pq_r, pq_hov)] {
                 if !hover {
                     continue;
                 }
-                let half = rect_f(
-                    r.left,
-                    scaled_grp.top,
-                    (r.right - r.left).max(0.0),
-                    sh,
+                self.surface.fill_rounded_rect(
+                    rect_f(r.left, scaled_grp.top, (r.right - r.left).max(0.0), sh),
+                    0.0,
+                    (1.0, 1.0, 1.0, 0.11 * hov_t),
                 );
-                self.surface
-                    .fill_rounded_rect(half, 0.0, (1.0, 1.0, 1.0, 0.11 * hov_t));
             }
             if clipped {
                 self.surface.pop_rounded_clip();
@@ -1056,7 +1057,7 @@ impl StatsPopupView {
         }
 
         // Crisp 1px vertical inner glass hairlines separating thirds
-        for x in [tm_r.right, rm_r.right] {
+        for x in [layout.footer_split_x, layout.footer_split_2_x] {
             self.surface.draw_line(
                 x,
                 scaled_grp.top + 8.0,
@@ -1070,21 +1071,25 @@ impl StatsPopupView {
         let ic = (0.94, 0.96, 1.0, 0.96);
         let draw_third = |popup: &mut Self,
                           rect: D2D_RECT_F,
-                          icon: IconDrawFn,
+                          kind: u8,
                           label: &str,
                           action: StatsAction| {
             let bw = rect.right - rect.left;
-            let label_w = label.chars().count() as f32 * 11.5;
+            let label_w = label.chars().count() as f32 * 8.6;
             let content_w = 17.0 + label_w;
-            let content_x = rect.left + ((bw - content_w) * 0.5).max(8.0);
-            icon(popup, content_x + 5.0, gcy, ic);
+            let content_x = rect.left + ((bw - content_w) * 0.5).max(6.0);
+            match kind {
+                0 => popup.draw_grid_activity_icon(content_x + 5.0, gcy, ic),
+                1 => popup.draw_gauge_icon(content_x + 6.0, gcy, ic),
+                _ => popup.draw_clean_icon(content_x + 6.0, gcy, ic),
+            }
             popup.surface.draw_text(
                 label,
                 &popup.fmt_btn_left,
                 rect_f(
                     content_x + 17.0,
                     scaled_grp.top,
-                    (rect.right - (content_x + 17.0) - 6.0).max(20.0),
+                    (rect.right - (content_x + 17.0) - 4.0).max(20.0),
                     sh,
                 ),
                 INK_PRIMARY,
@@ -1092,27 +1097,9 @@ impl StatsPopupView {
             popup.hits.push((rect, action));
         };
 
-        draw_third(
-            self,
-            tm_r,
-            Self::draw_grid_activity_icon,
-            tr!("Task Manager"),
-            StatsAction::OpenTaskManager,
-        );
-        draw_third(
-            self,
-            rm_r,
-            Self::draw_gauge_icon,
-            tr!("Resource Monitor"),
-            StatsAction::OpenResourceMonitor,
-        );
-        draw_third(
-            self,
-            pq_r,
-            Self::draw_clean_icon,
-            tr!("Clear Print Queue"),
-            StatsAction::ClearPrintQueue,
-        );
+        draw_third(self, tm_r, 0, "Task Manager", StatsAction::OpenTaskManager);
+        draw_third(self, rm_r, 1, "Resource Monitor", StatsAction::OpenResourceMonitor);
+        draw_third(self, pq_r, 2, "Clear Print Queue", StatsAction::ClearPrintQueue);
     }
 
     fn draw_sparkline_card(
@@ -1373,11 +1360,11 @@ impl StatsPopupView {
             self.draw_ac_plug_icon(card.left + 20.0, mid_y, ACCENT_PLATINUM);
             let (ac_rect, uptime_rect) = ac_power_label_rects(card);
             self.surface
-                .draw_text(tr!("AC Power"), &self.fmt_lbl, ac_rect, INK_PRIMARY);
+                .draw_text("AC Power", &self.fmt_lbl, ac_rect, INK_PRIMARY);
             let right_label = if uptime_text.is_empty() {
-                tr!("System Uptime").to_string()
+                "System Uptime".to_string()
             } else {
-                tr!("Up {uptime_text}").replace("{uptime_text}", uptime_text)
+                format!("Up {uptime_text}")
             };
             self.surface
                 .draw_text(&right_label, &self.fmt_sub, uptime_rect, INK_SECONDARY);
@@ -1427,20 +1414,20 @@ impl StatsPopupView {
         );
 
         let status = if battery.charging {
-            tr!("Charging").to_string()
+            "Charging".to_string()
         } else if battery.ac_online {
-            tr!("Plugged In").to_string()
+            "Plugged In".to_string()
         } else if let Some(secs) = battery.life_secs {
             let mins = secs / 60;
             let h = mins / 60;
             let m = mins % 60;
             if h > 0 {
-                tr!("{h}h {m}m left").replace("{h}", &h.to_string()).replace("{m}", &m.to_string())
+                format!("{h}h {m}m left")
             } else {
-                tr!("{m}m left").replace("{m}", &m.to_string())
+                format!("{m}m left")
             }
         } else {
-            tr!("On Battery").to_string()
+            "On Battery".to_string()
         };
         self.surface.draw_text(
             &status,
@@ -1453,9 +1440,9 @@ impl StatsPopupView {
         if let Some(hp) = battery.health_pct {
             let h_col = battery_health_color(hp);
             let (pill_w, text) = if battery.packs_partial {
-                (106.0, tr!("Pack 1 {hp}%").replace("{hp}", &hp.to_string()))
+                (106.0, format!("Pack 1 {hp}%"))
             } else {
-                (84.0, tr!("Health {hp}%").replace("{hp}", &hp.to_string()))
+                (84.0, format!("Health {hp}%"))
             };
             let pill = rect_f(card.right - 12.0 - pill_w, card.top + 9.5, pill_w, 19.0);
             self.surface
@@ -1508,7 +1495,7 @@ impl StatsPopupView {
 
         // 1. Drives Section Header + Icon-Only Refresh GlassButton (`26x26` circular DarkGlass)
         self.surface
-            .draw_text(tr!("DRIVES"), &self.fmt_sec, layout.drives_title, INK_SECONDARY);
+            .draw_text("DRIVES", &self.fmt_sec, layout.drives_title, INK_SECONDARY);
 
         let refresh_hov = self.is_hovered(layout.refresh_btn);
         let refresh_press = self.is_action_pressed(StatsAction::RefreshDrivesIcon);
@@ -1542,9 +1529,9 @@ impl StatsPopupView {
         self.draw_glass_plate(layout.drives_card, PLATE_RADIUS, 0.0);
         if storage.drives.is_empty() {
             let empty_msg = if storage.scanning {
-                tr!("Scanning drives...")
+                "Scanning drives..."
             } else {
-                tr!("Click Rescan to inspect drives")
+                "Click Rescan to inspect drives"
             };
             self.surface
                 .draw_text(empty_msg, &self.fmt_center, layout.drives_empty, INK_SECONDARY);
@@ -1567,7 +1554,7 @@ impl StatsPopupView {
                     .draw_text(badge_text, &self.fmt_tiny_center, row.badge, INK_PRIMARY);
 
                 let vol_name = if drive.label.is_empty() {
-                    tr!("Local Disk")
+                    "Local Disk"
                 } else {
                     &drive.label
                 };
@@ -1629,7 +1616,7 @@ impl StatsPopupView {
 
         // 2. Cleanable Caches Section Header + Live Total Reclaimable Pill
         self.surface.draw_text(
-            tr!("RECLAIMABLE CACHE"),
+            "RECLAIMABLE CACHE",
             &self.fmt_sec,
             layout.caches_title,
             INK_SECONDARY,
@@ -1669,9 +1656,9 @@ impl StatsPopupView {
         self.draw_glass_plate(layout.caches_card, PLATE_RADIUS, 0.0);
         if storage.categories.is_empty() {
             let empty_msg = if storage.scanning {
-                tr!("Scanning reclaimable caches...")
+                "Scanning reclaimable caches..."
             } else {
-                tr!("Tap Rescan to inspect safe caches")
+                "Tap Rescan to inspect safe caches"
             };
             self.surface
                 .draw_text(empty_msg, &self.fmt_center, layout.caches_empty, INK_SECONDARY);
@@ -1706,7 +1693,7 @@ impl StatsPopupView {
                 let label_alpha = if info.selected { 0.98 } else { 0.70 };
                 let sub_alpha = if info.selected { 0.86 } else { 0.56 };
                 self.surface.draw_text(
-                    tr!(info.category.label()),
+                    info.category.label(),
                     &self.fmt_lbl,
                     row.label,
                     (INK_PRIMARY.0, INK_PRIMARY.1, INK_PRIMARY.2, label_alpha),
@@ -2116,6 +2103,8 @@ struct MonitorLayout {
     proc_divider_y: f32,
     proc_rows_top: f32,
     footer_group: D2D_RECT_F,
+    footer_split_x: f32,
+    footer_split_2_x: f32,
     task_manager_btn: D2D_RECT_F,
     resource_monitor_btn: D2D_RECT_F,
     print_queue_btn: D2D_RECT_F,
@@ -2135,24 +2124,26 @@ impl MonitorLayout {
         let proc_h = (footer_y - 12.0) - proc_y;
 
         let footer_group = rect_f(SHELL_PAD_X, footer_y, inner_w, FOOTER_H);
-        let third_w = (footer_group.right - footer_group.left) / 3.0;
+        let third_w = inner_w / 3.0;
+        let footer_split_x = (footer_group.left + third_w).round();
+        let footer_split_2_x = (footer_group.left + third_w * 2.0).round();
         let task_manager_btn = rect_f(
             footer_group.left,
             footer_group.top,
-            third_w,
-            footer_group.bottom - footer_group.top,
+            footer_split_x - footer_group.left,
+            FOOTER_H,
         );
         let resource_monitor_btn = rect_f(
-            footer_group.left + third_w,
+            footer_split_x,
             footer_group.top,
-            third_w,
-            footer_group.bottom - footer_group.top,
+            footer_split_2_x - footer_split_x,
+            FOOTER_H,
         );
         let print_queue_btn = rect_f(
-            footer_group.left + third_w * 2.0,
+            footer_split_2_x,
             footer_group.top,
-            third_w,
-            footer_group.bottom - footer_group.top,
+            footer_group.right - footer_split_2_x,
+            FOOTER_H,
         );
 
         Self {
@@ -2165,6 +2156,8 @@ impl MonitorLayout {
             proc_divider_y: proc_y + 34.0,
             proc_rows_top: proc_y + 39.0,
             footer_group,
+            footer_split_x,
+            footer_split_2_x,
             task_manager_btn,
             resource_monitor_btn,
             print_queue_btn,
@@ -2365,13 +2358,13 @@ fn can_clean_storage(storage: &StorageSnapshot, selected_bytes: u64) -> bool {
 
 fn format_reclaim_badge(storage: &StorageSnapshot) -> String {
     if storage.cleaning {
-        tr!("Cleaning...").to_string()
+        "Cleaning...".to_string()
     } else if storage.scanning {
-        tr!("Scanning...").to_string()
+        "Scanning...".to_string()
     } else if let Some(freed) = storage.last_freed_bytes {
-        tr!("Freed {}").replace("{}", &format_bytes(freed))
+        format!("Freed {}", format_bytes(freed))
     } else if storage.categories.is_empty() {
-        tr!("Not scanned").to_string()
+        "Not scanned".to_string()
     } else {
         format_bytes(storage.total_reclaimable)
     }
@@ -2379,34 +2372,36 @@ fn format_reclaim_badge(storage: &StorageSnapshot) -> String {
 
 fn format_clean_cta_label(storage: &StorageSnapshot, selected_bytes: u64) -> String {
     if storage.cleaning {
-        tr!("Cleaning...").to_string()
+        "Cleaning...".to_string()
     } else if storage.scanning && storage.categories.is_empty() {
-        tr!("Scanning...").to_string()
+        "Scanning...".to_string()
     } else if selected_bytes > 0 {
-        tr!("Clean · {}").replace("{}", &format_bytes(selected_bytes))
+        format!("Clean · {}", format_bytes(selected_bytes))
     } else {
-        tr!("Clean").to_string()
+        "Clean".to_string()
     }
 }
 
 #[cfg(test)]
 fn format_storage_summary(storage: &StorageSnapshot, selected_bytes: u64) -> String {
     if storage.cleaning {
-        tr!("Cleaning...").to_string()
+        "Cleaning...".to_string()
     } else if storage.scanning && storage.categories.is_empty() {
-        tr!("Scanning...").to_string()
+        "Scanning...".to_string()
     } else if storage.categories.is_empty() {
-        tr!("Ready to scan").to_string()
+        "Ready to scan".to_string()
     } else if let Some(freed) = storage.last_freed_bytes {
         if selected_bytes == 0 {
-            tr!("Freed {}").replace("{}", &format_bytes(freed))
+            format!("Freed {}", format_bytes(freed))
         } else {
-            tr!("Freed {} · {} selected")
-                .replace("{}", &format_bytes(freed))
-                .replacen("{}", &format_bytes(selected_bytes), 1)
+            format!(
+                "Freed {} · {} selected",
+                format_bytes(freed),
+                format_bytes(selected_bytes)
+            )
         }
     } else {
-        tr!("{} selected").replace("{}", &format_bytes(selected_bytes))
+        format!("{} selected", format_bytes(selected_bytes))
     }
 }
 
@@ -2461,12 +2456,10 @@ fn format_battery_meta(battery: &BatteryHealth, uptime_text: &str) -> String {
     let cyc = battery.cycle_count.map(|c| format!("{c} cycles"));
     let up = (!uptime_text.is_empty()).then(|| uptime_text.to_string());
     let mut parts = Vec::with_capacity(3);
-    // Show the capacity line first on battery cards; cycle count stays optional.
-    if let Some(c) = cap {
-        parts.push(c);
-    }
     if let Some(k) = cyc {
         parts.push(k);
+    } else if let Some(c) = cap {
+        parts.push(c);
     }
     if let Some(u) = up {
         parts.push(u);
@@ -2633,13 +2626,11 @@ mod tests {
             layout.resource_monitor_btn,
             layout.print_queue_btn
         ));
-        assert!(!rects_overlap(
-            layout.task_manager_btn,
-            layout.print_queue_btn
-        ));
-        assert!((layout.task_manager_btn.right - layout.resource_monitor_btn.left).abs() < 1e-3);
-        assert!((layout.resource_monitor_btn.right - layout.print_queue_btn.left).abs() < 1e-3);
-        assert!(layout.proc_rows_top + 5.0 * 30.0 + 28.0 <= layout.proc_card.bottom);
+        assert_eq!(layout.task_manager_btn.right, layout.footer_split_x);
+        assert_eq!(layout.resource_monitor_btn.left, layout.footer_split_x);
+        assert_eq!(layout.resource_monitor_btn.right, layout.footer_split_2_x);
+        assert_eq!(layout.print_queue_btn.left, layout.footer_split_2_x);
+        assert!(layout.proc_rows_top + 5.0 * 35.0 <= layout.proc_card.bottom);
     }
 
     #[test]
@@ -2819,6 +2810,10 @@ mod tests {
             (
                 layout.resource_monitor_btn,
                 StatsAction::OpenResourceMonitor,
+            ),
+            (
+                layout.print_queue_btn,
+                StatsAction::ClearPrintQueue,
             ),
         ];
         let (tx, ty) = rect_center(layout.task_manager_btn);

@@ -1,8 +1,6 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use crate::sys::light_player;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
@@ -18,7 +16,6 @@ pub struct MediaSnapshot {
     pub is_playing: bool,
     pub position_secs: f64,
     pub duration_secs: f64,
-    pub player_volume: f32,
     pub track_list: Vec<crate::sys::folder_player::TrackInfo>,
     pub current_index: usize,
     pub repeat_mode: crate::sys::folder_player::RepeatMode,
@@ -38,7 +35,6 @@ impl Default for MediaSnapshot {
             is_playing: false,
             position_secs: 0.0,
             duration_secs: 0.0,
-            player_volume: 1.0,
             track_list: Vec::new(),
             current_index: 0,
             repeat_mode: crate::sys::folder_player::RepeatMode::RepeatAll,
@@ -51,8 +47,6 @@ impl Default for MediaSnapshot {
     }
 }
 
-/// 传输控制指令:目前灵动岛走的是另一条播放控制路径,这套通道保留给后续接入。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub enum MediaCommand {
     TogglePlayPause,
@@ -62,26 +56,16 @@ pub enum MediaCommand {
     LaunchPlayer,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct MediaConfig {
-    pub player_path: Option<String>,
-}
-
-/// 媒体会话服务:后台线程负责采样,`cmd_tx`/`cfg` 目前没有调用方读取(保留通道)。
-#[allow(dead_code)]
 pub struct MediaService {
     state: Arc<Mutex<MediaSnapshot>>,
     cmd_tx: std::sync::mpsc::Sender<MediaCommand>,
-    cfg: Arc<Mutex<MediaConfig>>,
 }
 
 impl MediaService {
-    pub fn start(config: MediaConfig) -> Self {
+    pub fn start(player_path: Option<String>) -> Self {
         let state = Arc::new(Mutex::new(MediaSnapshot::default()));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<MediaCommand>();
         let bg_state = Arc::clone(&state);
-        let cfg = Arc::new(Mutex::new(config));
-        let bg_cfg = Arc::clone(&cfg);
 
         thread::spawn(move || {
             let _ = unsafe {
@@ -107,29 +91,21 @@ impl MediaService {
                 let mut had_cmd = false;
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     had_cmd = true;
-                    let cfg = bg_cfg.lock().map(|g| g.clone()).unwrap_or_default();
-                    dispatch_command(&manager, cmd, &cfg);
+                    dispatch_command(&manager, cmd, player_path.as_deref());
                 }
                 if had_cmd {
                     thread::sleep(Duration::from_millis(60));
                 }
 
                 let mut is_playing_now = false;
-                let snap = match light_player::status() {
+                let snap = match crate::sys::light_player::status() {
                     Some(light) if light.has_track() => {
-                        // 本地清音播放器在线且有曲目：直接用本地快照，跳过 GSMTC。
                         let playing = light.is_playing();
                         is_playing_now = playing;
                         let pos_s = light.position_ms.max(0) as f64 / 1000.0;
                         let dur_s = light.duration_ms.max(0) as f64 / 1000.0;
                         let art_key = format!("light|{}|{}", light.title, light.artist);
-                        let sig = (
-                            true,
-                            art_key.clone(),
-                            playing,
-                            pos_s as u32,
-                            dur_s as u32,
-                        );
+                        let sig = (true, art_key.clone(), playing, pos_s as u32, dur_s as u32);
                         if sig != last_sig {
                             last_sig = sig;
                             version = version.wrapping_add(1);
@@ -141,7 +117,6 @@ impl MediaService {
                             is_playing: playing,
                             position_secs: pos_s,
                             duration_secs: dur_s,
-                            player_volume: 1.0,
                             track_list: Vec::new(),
                             current_index: 0,
                             repeat_mode: crate::sys::folder_player::RepeatMode::RepeatAll,
@@ -222,7 +197,6 @@ impl MediaService {
                             is_playing,
                             position_secs: pos_s,
                             duration_secs: dur_s,
-                            player_volume: 1.0,
                             track_list: Vec::new(),
                             current_index: 0,
                             repeat_mode: crate::sys::folder_player::RepeatMode::RepeatAll,
@@ -242,12 +216,11 @@ impl MediaService {
                             last_sig = sig;
                             version = version.wrapping_add(1);
                         }
-                        MediaSnapshot {
-                            version,
-                            ..Default::default()
-                        }
+                        let mut s = MediaSnapshot::default();
+                        s.version = version;
+                        s
                     }
-                    }
+                    },
                 };
 
                 if let Ok(mut guard) = bg_state.lock() {
@@ -262,8 +235,7 @@ impl MediaService {
                 };
                 match cmd_rx.recv_timeout(wait) {
                     Ok(cmd) => {
-                        let cfg = bg_cfg.lock().map(|g| g.clone()).unwrap_or_default();
-                        dispatch_command(&manager, cmd, &cfg);
+                        dispatch_command(&manager, cmd, player_path.as_deref());
                         thread::sleep(Duration::from_millis(60));
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -272,7 +244,7 @@ impl MediaService {
             }
         });
 
-        Self { state, cmd_tx, cfg }
+        Self { state, cmd_tx }
     }
 
     pub fn snapshot(&self) -> MediaSnapshot {
@@ -282,16 +254,8 @@ impl MediaService {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub fn send(&self, cmd: MediaCommand) {
         let _ = self.cmd_tx.send(cmd);
-    }
-
-    #[allow(dead_code)]
-    pub fn update_config(&self, config: MediaConfig) {
-        if let Ok(mut guard) = self.cfg.lock() {
-            *guard = config;
-        }
     }
 }
 
@@ -368,7 +332,7 @@ fn extract_vibrant_accent(bytes: &[u8]) -> Option<(f32, f32, f32)> {
             let min_c = r.min(g).min(b);
             let sat = if max_c > 0.01 { (max_c - min_c) / max_c } else { 0.0 };
             let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            if !(0.12..=0.94).contains(&lum) {
+            if lum < 0.12 || lum > 0.94 {
                 continue;
             }
             let score = sat * 2.0 + lum * 0.5;
@@ -456,22 +420,19 @@ fn select_session(
 fn dispatch_command(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     cmd: MediaCommand,
-    config: &MediaConfig,
+    player_path: Option<&str>,
 ) {
     if matches!(cmd, MediaCommand::LaunchPlayer) {
-        if let Some(path) = config.player_path.as_deref().filter(|p| !p.trim().is_empty()) {
-            let _ = light_player::launch_player(path);
+        if let Some(path) = player_path.filter(|p| !p.trim().is_empty()) {
+            let _ = crate::sys::light_player::launch_player(path);
         }
         return;
     }
-
-    // 优先本地「清音播放器」命名管道通道；接管成功就不再走 GSMTC。
-    if let Some(pipe_cmd) = light_player::command_to_pipe(&cmd) {
-        if light_player::send(pipe_cmd) {
+    if let Some(pipe_cmd) = crate::sys::light_player::command_to_pipe(&cmd) {
+        if crate::sys::light_player::send(pipe_cmd) {
             return;
         }
     }
-
     let Some(session) = select_session(manager) else {
         return;
     };

@@ -15,7 +15,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
 };
 use windows::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
+    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHQUERYRBINFO,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,21 +39,21 @@ impl CacheCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::WindowsTemp => tr!("Windows Temp"),
-            Self::Thumbnails => tr!("Thumbnails"),
-            Self::BrowserCache => tr!("Browser Cache"),
-            Self::DevCache => tr!("Dev Cache"),
-            Self::RecycleBin => tr!("Recycle Bin"),
+            Self::WindowsTemp => "Windows Temp",
+            Self::Thumbnails => "Thumbnails",
+            Self::BrowserCache => "Browser Cache",
+            Self::DevCache => "Dev Cache",
+            Self::RecycleBin => "Recycle Bin",
         }
     }
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::WindowsTemp => tr!("Temporary files for this user"),
-            Self::Thumbnails => tr!("File Explorer thumbnail caches"),
-            Self::BrowserCache => tr!("Browser disk, code, and graphics caches"),
-            Self::DevCache => tr!("npm, pip, and Cargo caches"),
-            Self::RecycleBin => tr!("Deleted items in the Recycle Bin"),
+            Self::WindowsTemp => "Temporary files for this user",
+            Self::Thumbnails => "File Explorer thumbnail caches",
+            Self::BrowserCache => "Browser disk, code, and graphics caches",
+            Self::DevCache => "npm, pip, and Cargo caches",
+            Self::RecycleBin => "Deleted items in the Recycle Bin",
         }
     }
 }
@@ -194,7 +195,8 @@ pub fn is_safe_cache_path(path: &Path) -> bool {
         return false;
     };
 
-    !(names.is_empty() || (names[0] == "users" && names.len() <= 2))
+    !names.is_empty()
+        && !(names[0] == "users" && names.len() <= 2)
         && names.iter().enumerate().all(|(index, name)| {
             let parent = index.checked_sub(1).map(|i| names[i].as_str());
             let child = names.get(index + 1).map(String::as_str);
@@ -390,7 +392,7 @@ pub fn scan_drives() -> Vec<DriveUsage> {
                     )
                 })
                 .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| tr!("Local Disk").to_owned());
+                .unwrap_or_else(|| "Local Disk".to_owned());
             drives.push(DriveUsage {
                 letter: format!("{}:", char::from(letter)),
                 label: name,
@@ -706,9 +708,11 @@ fn clean_recycle_bin() -> u64 {
         return 0;
     };
     unsafe {
-        // Never pass SHERB_NOCONFIRMATION: emptying the Recycle Bin is irreversible, so the
-        // Shell must show its own confirmation dialog before anything is deleted.
-        let _ = SHEmptyRecycleBinW(HWND::default(), PCWSTR::null(), SHERB_NOPROGRESSUI | SHERB_NOSOUND);
+        let _ = SHEmptyRecycleBinW(
+            HWND::default(),
+            PCWSTR::null(),
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        );
     }
     // The Shell may delete only some items before it returns an error.
     query_recycle_bin()

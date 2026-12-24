@@ -6,7 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -105,20 +105,62 @@ impl WeatherKind {
     }
 }
 
+/// Round a temperature to one decimal place for display ("-5.6").
+pub fn fmt_temp(t: f64) -> String {
+    format!("{:.1}", round_temp1(t))
+}
+
+/// 统一一位小数温度显示（兼容 1.9.2 调用点）。
+pub fn format_temp(temp_c: f64, use_fahrenheit: bool) -> String {
+    let v = if use_fahrenheit {
+        round_temp1(temp_c * 1.8 + 32.0)
+    } else {
+        round_temp1(temp_c)
+    };
+    format!("{:.1}°", v)
+}
+
+pub fn uv_category(uv: f32) -> &'static str {
+    match uv {
+        ..3.0 => "Low",
+        ..6.0 => "Moderate",
+        ..8.0 => "High",
+        ..11.0 => "Very High",
+        _ => "Extreme",
+    }
+}
+
+fn sunrise_time(iso: &str) -> Option<String> {
+    let (hour, minute) = iso.split_once('T')?.1.split_once(':')?;
+    let (h, m) = (hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let suffix = if h < 12 { "AM" } else { "PM" };
+    Some(format!("{}:{m:02} {suffix}", (h + 11) % 12 + 1))
+}
+
+/// Keep one decimal place without binary-float noise in cached JSON.
+fn round_temp1(t: f64) -> f64 {
+    (t * 10.0).round() / 10.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HourlyForecast {
     pub label: String,
-    pub temp_c: i32,
+    pub temp_c: f64,
     pub kind: WeatherKind,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DailyForecast {
+    #[serde(default)]
+    pub precip_prob_pct: u8,
     #[serde(default)]
     pub iso_date: String, // "YYYY-MM-DD"
     pub label: String,    // "Today", "Sun", "Mon", ...
-    pub low_c: i32,
-    pub high_c: i32,
+    pub low_c: f64,
+    pub high_c: f64,
     pub kind: WeatherKind,
 }
 
@@ -146,12 +188,16 @@ pub struct WeatherSnapshot {
     pub source: WeatherSource,
     pub city: String,
     pub region: String,
-    pub temp_c: i32,
-    pub feels_like_c: i32,
-    pub high_c: i32,
-    pub low_c: i32,
+    pub temp_c: f64,
+    pub feels_like_c: f64,
+    pub high_c: f64,
+    pub low_c: f64,
     pub humidity_pct: u8,
     pub wind_kmh: u16,
+    #[serde(default)]
+    pub uv_index: f32,
+    #[serde(default)]
+    pub sunrise_label: String,
     pub condition: String,
     pub kind: WeatherKind,
     pub is_day: bool,
@@ -176,12 +222,14 @@ impl Default for WeatherSnapshot {
             source: WeatherSource::default(),
             city: String::new(),
             region: String::new(),
-            temp_c: 0,
-            feels_like_c: 0,
-            high_c: 0,
-            low_c: 0,
+            temp_c: 0.0,
+            feels_like_c: 0.0,
+            high_c: 0.0,
+            low_c: 0.0,
             humidity_pct: 0,
             wind_kmh: 0,
+            uv_index: 0.0,
+            sunrise_label: String::new(),
             condition: String::new(),
             kind: WeatherKind::ClearDay,
             is_day: true,
@@ -637,79 +685,250 @@ struct GeoLocation {
     lon: f64,
 }
 
-/// Major mainland-China cities with their 中国天气网 (weather.com.cn) city IDs,
-/// used to resolve a lat/lon to a domestic station. When no city is close enough
-/// the caller falls back to the international provider.
+/// Mainland-China 中国天气网 (weather.com.cn) stations, including Beijing districts
+/// so a device-level location can resolve to the local district station (e.g. 房山)
+/// instead of the city-center station (北京).
 struct ChinaCity {
     code: &'static str,
     name: &'static str,
+    region: &'static str,
     lat: f64,
     lon: f64,
+    district: bool,
 }
 
 static CHINA_CITIES: &[ChinaCity] = &[
-    ChinaCity { code: "101010100", name: "北京", lat: 39.90, lon: 116.40 },
-    ChinaCity { code: "101020100", name: "上海", lat: 31.23, lon: 121.47 },
-    ChinaCity { code: "101030100", name: "天津", lat: 39.13, lon: 117.20 },
-    ChinaCity { code: "101040100", name: "重庆", lat: 29.56, lon: 106.55 },
-    ChinaCity { code: "101050101", name: "哈尔滨", lat: 45.80, lon: 126.53 },
-    ChinaCity { code: "101060101", name: "长春", lat: 43.88, lon: 125.32 },
-    ChinaCity { code: "101070101", name: "沈阳", lat: 41.80, lon: 123.43 },
-    ChinaCity { code: "101080101", name: "呼和浩特", lat: 40.84, lon: 111.75 },
-    ChinaCity { code: "101090101", name: "石家庄", lat: 38.04, lon: 114.51 },
-    ChinaCity { code: "101100101", name: "太原", lat: 37.87, lon: 112.55 },
-    ChinaCity { code: "101110101", name: "西安", lat: 34.34, lon: 108.94 },
-    ChinaCity { code: "101120201", name: "青岛", lat: 36.07, lon: 120.38 },
-    ChinaCity { code: "101130101", name: "乌鲁木齐", lat: 43.83, lon: 87.62 },
-    ChinaCity { code: "101140101", name: "拉萨", lat: 29.65, lon: 91.13 },
-    ChinaCity { code: "101150101", name: "西宁", lat: 36.62, lon: 101.78 },
-    ChinaCity { code: "101160101", name: "兰州", lat: 36.06, lon: 103.83 },
-    ChinaCity { code: "101170101", name: "银川", lat: 38.47, lon: 106.23 },
-    ChinaCity { code: "101180101", name: "郑州", lat: 34.75, lon: 113.63 },
-    ChinaCity { code: "101190101", name: "南京", lat: 32.06, lon: 118.80 },
-    ChinaCity { code: "101200101", name: "武汉", lat: 30.59, lon: 114.31 },
-    ChinaCity { code: "101210101", name: "杭州", lat: 30.27, lon: 120.15 },
-    ChinaCity { code: "101220101", name: "合肥", lat: 31.82, lon: 117.23 },
-    ChinaCity { code: "101230101", name: "福州", lat: 26.07, lon: 119.30 },
-    ChinaCity { code: "101230201", name: "厦门", lat: 24.48, lon: 118.09 },
-    ChinaCity { code: "101240101", name: "南昌", lat: 28.68, lon: 115.86 },
-    ChinaCity { code: "101250101", name: "长沙", lat: 28.23, lon: 112.94 },
-    ChinaCity { code: "101260101", name: "贵阳", lat: 26.65, lon: 106.63 },
-    ChinaCity { code: "101270101", name: "成都", lat: 30.57, lon: 104.07 },
-    ChinaCity { code: "101280101", name: "广州", lat: 23.13, lon: 113.26 },
-    ChinaCity { code: "101280601", name: "深圳", lat: 22.55, lon: 114.06 },
-    ChinaCity { code: "101290101", name: "昆明", lat: 25.04, lon: 102.72 },
-    ChinaCity { code: "101300101", name: "南宁", lat: 22.82, lon: 108.32 },
-    ChinaCity { code: "101310101", name: "海口", lat: 20.04, lon: 110.32 },
-    ChinaCity { code: "101210401", name: "宁波", lat: 29.87, lon: 121.55 },
-    ChinaCity { code: "101070201", name: "大连", lat: 38.91, lon: 121.62 },
+    // Beijing districts (station codes verified against d1.weather.com.cn/sk_2d)
+    ChinaCity { code: "101010100", name: "北京", region: "北京", lat: 39.9042, lon: 116.4074, district: true },
+    ChinaCity { code: "101010200", name: "海淀", region: "北京", lat: 39.9593, lon: 116.2981, district: true },
+    ChinaCity { code: "101010300", name: "朝阳", region: "北京", lat: 39.9219, lon: 116.4864, district: true },
+    ChinaCity { code: "101010400", name: "顺义", region: "北京", lat: 40.1288, lon: 116.6539, district: true },
+    ChinaCity { code: "101010500", name: "怀柔", region: "北京", lat: 40.3161, lon: 116.6317, district: true },
+    ChinaCity { code: "101010600", name: "通州", region: "北京", lat: 39.9097, lon: 116.6564, district: true },
+    ChinaCity { code: "101010700", name: "昌平", region: "北京", lat: 40.2207, lon: 116.2313, district: true },
+    ChinaCity { code: "101010800", name: "延庆", region: "北京", lat: 40.4567, lon: 116.0125, district: true },
+    ChinaCity { code: "101010900", name: "丰台", region: "北京", lat: 39.8585, lon: 116.2868, district: true },
+    ChinaCity { code: "101011000", name: "石景山", region: "北京", lat: 39.9054, lon: 116.2234, district: true },
+    ChinaCity { code: "101011100", name: "大兴", region: "北京", lat: 39.7268, lon: 116.3411, district: true },
+    ChinaCity { code: "101011200", name: "房山", region: "北京", lat: 39.7586, lon: 116.1392, district: true },
+    ChinaCity { code: "101011300", name: "密云", region: "北京", lat: 40.3776, lon: 116.8428, district: true },
+    ChinaCity { code: "101011400", name: "门头沟", region: "北京", lat: 39.9415, lon: 116.1064, district: true },
+    ChinaCity { code: "101011500", name: "平谷", region: "北京", lat: 40.1415, lon: 117.1245, district: true },
+    // Major mainland-China cities
+    ChinaCity { code: "101020100", name: "上海", region: "", lat: 31.23, lon: 121.47, district: false },
+    ChinaCity { code: "101030100", name: "天津", region: "", lat: 39.13, lon: 117.20, district: false },
+    ChinaCity { code: "101040100", name: "重庆", region: "", lat: 29.56, lon: 106.55, district: false },
+    ChinaCity { code: "101050101", name: "哈尔滨", region: "", lat: 45.80, lon: 126.53, district: false },
+    ChinaCity { code: "101060101", name: "长春", region: "", lat: 43.88, lon: 125.32, district: false },
+    ChinaCity { code: "101070101", name: "沈阳", region: "", lat: 41.80, lon: 123.43, district: false },
+    ChinaCity { code: "101080101", name: "呼和浩特", region: "", lat: 40.84, lon: 111.75, district: false },
+    ChinaCity { code: "101090101", name: "石家庄", region: "", lat: 38.04, lon: 114.51, district: false },
+    ChinaCity { code: "101100101", name: "太原", region: "", lat: 37.87, lon: 112.55, district: false },
+    ChinaCity { code: "101110101", name: "西安", region: "", lat: 34.34, lon: 108.94, district: false },
+    ChinaCity { code: "101120201", name: "青岛", region: "", lat: 36.07, lon: 120.38, district: false },
+    ChinaCity { code: "101130101", name: "乌鲁木齐", region: "", lat: 43.83, lon: 87.62, district: false },
+    ChinaCity { code: "101140101", name: "拉萨", region: "", lat: 29.65, lon: 91.13, district: false },
+    ChinaCity { code: "101150101", name: "西宁", region: "", lat: 36.62, lon: 101.78, district: false },
+    ChinaCity { code: "101160101", name: "兰州", region: "", lat: 36.06, lon: 103.83, district: false },
+    ChinaCity { code: "101170101", name: "银川", region: "", lat: 38.47, lon: 106.23, district: false },
+    ChinaCity { code: "101180101", name: "郑州", region: "", lat: 34.75, lon: 113.63, district: false },
+    ChinaCity { code: "101190101", name: "南京", region: "", lat: 32.06, lon: 118.80, district: false },
+    ChinaCity { code: "101200101", name: "武汉", region: "", lat: 30.59, lon: 114.31, district: false },
+    ChinaCity { code: "101210101", name: "杭州", region: "", lat: 30.27, lon: 120.15, district: false },
+    ChinaCity { code: "101220101", name: "合肥", region: "", lat: 31.82, lon: 117.23, district: false },
+    ChinaCity { code: "101230101", name: "福州", region: "", lat: 26.07, lon: 119.30, district: false },
+    ChinaCity { code: "101230201", name: "厦门", region: "", lat: 24.48, lon: 118.09, district: false },
+    ChinaCity { code: "101240101", name: "南昌", region: "", lat: 28.68, lon: 115.86, district: false },
+    ChinaCity { code: "101250101", name: "长沙", region: "", lat: 28.23, lon: 112.94, district: false },
+    ChinaCity { code: "101260101", name: "贵阳", region: "", lat: 26.65, lon: 106.63, district: false },
+    ChinaCity { code: "101270101", name: "成都", region: "", lat: 30.57, lon: 104.07, district: false },
+    ChinaCity { code: "101280101", name: "广州", region: "", lat: 23.13, lon: 113.26, district: false },
+    ChinaCity { code: "101280601", name: "深圳", region: "", lat: 22.55, lon: 114.06, district: false },
+    ChinaCity { code: "101290101", name: "昆明", region: "", lat: 25.04, lon: 102.72, district: false },
+    ChinaCity { code: "101300101", name: "南宁", region: "", lat: 22.82, lon: 108.32, district: false },
+    ChinaCity { code: "101310101", name: "海口", region: "", lat: 20.04, lon: 110.32, district: false },
+    ChinaCity { code: "101210401", name: "宁波", region: "", lat: 29.87, lon: 121.55, district: false },
+    ChinaCity { code: "101070201", name: "大连", region: "", lat: 38.91, lon: 121.62, district: false },
 ];
 
-/// Resolve a lat/lon to a domestic station. Exact/near name matches win; otherwise
-/// use the nearest city within a generous threshold. Foreign cities return None so
-/// the caller falls back to the international provider.
-fn china_city_code(loc: &GeoLocation) -> Option<&'static str> {
-    let wanted = loc.city.trim().trim_end_matches('市');
+/// Resolve a location to its domestic station. Exact name wins; for compound names
+/// such as "北京市房山区" the longest contained station name (房山) wins over the
+/// municipality (北京). With no name match, pick the nearest station by coordinates
+/// so device-level positioning resolves to the local district.
+fn china_station(loc: &GeoLocation) -> Option<&'static ChinaCity> {
+    let mut wanted = loc.city.trim().to_string();
+    while let Some(trimmed) = wanted.strip_suffix(['市', '区', '县']) {
+        wanted = trimmed.trim_end().to_string();
+    }
     if !wanted.is_empty() {
+        if let Some(c) = CHINA_CITIES.iter().find(|c| c.name == wanted) {
+            return Some(c);
+        }
+        // Suffix match first: "北京房山" is 房山, not 北京.
+        let mut best_suffix: Option<(&ChinaCity, usize)> = None;
         for c in CHINA_CITIES {
-            if c.name == wanted || wanted.contains(c.name) || c.name.contains(wanted) {
-                return Some(c.code);
+            if !c.name.is_empty() && wanted.ends_with(c.name) {
+                let len = c.name.chars().count();
+                if best_suffix.map_or(true, |(_, bl)| len > bl) {
+                    best_suffix = Some((c, len));
+                }
             }
+        }
+        if let Some((c, _)) = best_suffix {
+            return Some(c);
+        }
+        let mut best_name: Option<(&ChinaCity, usize)> = None;
+        for c in CHINA_CITIES {
+            if !c.name.is_empty() && wanted.contains(c.name) {
+                let len = c.name.chars().count();
+                if best_name.map_or(true, |(_, bl)| len > bl) {
+                    best_name = Some((c, len));
+                }
+            }
+        }
+        if let Some((c, _)) = best_name {
+            return Some(c);
         }
     }
     let mut best: Option<(&ChinaCity, f64)> = None;
     for c in CHINA_CITIES {
         let dlat = c.lat - loc.lat;
-        let dlon = (c.lon - loc.lon).abs();
+        let dlon = (c.lon - loc.lon) * 0.75;
         let dist = (dlat * dlat + dlon * dlon).sqrt();
         if best.map_or(true, |(_, bd)| dist < bd) {
             best = Some((c, dist));
         }
     }
     match best {
-        Some((c, dist)) if dist <= 3.0 => Some(c.code),
+        Some((c, dist)) if c.district && dist <= 0.7 => Some(c),
+        Some((c, dist)) if dist <= 3.0 => Some(c),
         _ => None,
     }
+}
+
+fn china_city_code(loc: &GeoLocation) -> Option<&'static str> {
+    china_station(loc).map(|c| c.code)
+}
+
+/// Cached dynamic station lookup for cities outside `CHINA_CITIES`.
+static CHINA_STATION_LOOKUP: OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+    OnceLock::new();
+
+fn china_station_lookup_cache() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    CHINA_STATION_LOOKUP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Resolve any Chinese city/district name to its official weather.com.cn
+/// station code via the domestic search endpoint. Results are cached so the
+/// primary provider works even for cities absent from the static station list.
+fn china_station_code_by_search(query: &str, region: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    if let Some(cached) = china_station_lookup_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(query).cloned())
+    {
+        return if cached.is_empty() { None } else { Some(cached) };
+    }
+
+    let url = format!(
+        "https://toy1.weather.com.cn/search?cityname={}",
+        percent_encode_query(query)
+    );
+    let resp = winhttp::request(
+        "GET",
+        &url,
+        &[("User-Agent", "Mozilla/5.0"), ("Referer", "https://www.weather.com.cn/")],
+        None,
+    )
+    .ok()?;
+    if resp.status < 200 || resp.status >= 300 {
+        return None;
+    }
+    let body = resp.body.trim();
+    let body = body.strip_prefix('(').unwrap_or(body);
+    let body = body.strip_suffix(')').unwrap_or(body);
+    let arr: Value = serde_json::from_str(body).ok()?;
+    let items = arr.as_array()?;
+
+    let mut wanted_region: String = region.trim().to_string();
+    for suffix in ["特别行政区", "自治区", "省", "市"] {
+        if let Some(stripped) = wanted_region.strip_suffix(suffix) {
+            wanted_region = stripped.to_string();
+        }
+    }
+    let mut best: Option<(i32, String)> = None;
+    for item in items {
+        let Some(raw) = item.get("ref").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let parts: Vec<&str> = raw.split('~').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let code = parts[0].trim();
+        if code.len() != 9 && code.len() != 12 {
+            continue;
+        }
+        if !code.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let name = parts[2].trim();
+        if name.is_empty()
+            || ["景点", "公园", "博物馆", "大学", "学院", "工业园", "开发区", "科技", "大道", "镇", "乡", "村", "机场"]
+                .iter()
+                .any(|bad| name.contains(bad))
+        {
+            continue;
+        }
+        let mut score: i32 = 0;
+        if name == query {
+            score += 100;
+        } else if name.contains(query) || query.contains(name) {
+            score += 45;
+        } else {
+            continue;
+        }
+        if !wanted_region.is_empty() {
+            let province = parts.last().copied().unwrap_or("");
+            if province.contains(&wanted_region) || wanted_region.contains(province) {
+                score += 25;
+            }
+        }
+        if code.len() == 9 {
+            score += 15;
+        }
+        score -= name.chars().count() as i32;
+        if best.as_ref().map_or(true, |(bs, _)| score > *bs) {
+            best = Some((score, code.to_string()));
+        }
+    }
+    let result = best
+        .filter(|(score, _)| *score >= 60)
+        .map(|(_, code)| code)
+        .unwrap_or_default();
+    if let Ok(mut cache) = china_station_lookup_cache().lock() {
+        cache.insert(query.to_string(), result.clone());
+    }
+    if result.is_empty() { None } else { Some(result) }
+}
+
+/// Primary 中国天气网 station resolver: static table first (fast, exact for
+/// major cities and Beijing districts), then the official search endpoint.
+fn resolve_china_station_code(loc: &GeoLocation) -> Option<String> {
+    if let Some(code) = china_city_code(loc) {
+        return Some(code.to_string());
+    }
+    if let Some(code) = china_station_code_by_search(&loc.city, &loc.region) {
+        return Some(code);
+    }
+    if !loc.region.trim().is_empty() {
+        return china_station_code_by_search(&loc.region, "");
+    }
+    None
 }
 
 /// Map a Chinese weather description to an icon kind and short label.
@@ -743,8 +962,12 @@ fn map_china_condition(text: &str, is_day: bool) -> (WeatherKind, String) {
     (kind, label)
 }
 
-/// Extract the signed temperature from strings like "高温 3℃" / "低温 -8℃".
-fn china_temp(val: Option<&Value>) -> Option<i32> {
+/// Extract the signed temperature (including one decimal) from strings like
+/// "高温 3℃" / "低温 -8℃" / "-5.6".
+fn china_temp(val: Option<&Value>) -> Option<f64> {
+    if let Some(n) = val.and_then(|x| x.as_f64()) {
+        return Some(round_temp1(n));
+    }
     let s = val?.as_str()?;
     let bytes = s.as_bytes();
     let mut idx = None;
@@ -762,7 +985,132 @@ fn china_temp(val: Option<&Value>) -> Option<i32> {
     while end < bytes.len() && bytes[end].is_ascii_digit() {
         end += 1;
     }
-    s[start..end].parse::<i32>().ok()
+    if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    s[start..end].parse::<f64>().ok().map(round_temp1)
+}
+
+/// Extract a JS object literal assigned via `var <name> = {...};` from a
+/// weather.com.cn page (dataSK, fc, cityDZ, ...).
+fn extract_js_object(body: &str, name: &str) -> Option<Value> {
+    let needle = format!("var {name}");
+    let pos = body.find(&needle)?;
+    let bytes = body.as_bytes();
+    let mut i = pos + needle.len();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'=') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut end = None;
+    for idx in i..bytes.len() {
+        let b = bytes[idx];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(idx + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    serde_json::from_str(&body[i..end?]).ok()
+}
+
+/// Map official weather.com.cn day/night weather codes to Chinese labels.
+fn china_weather_code_label(code: &str) -> &'static str {
+    match code {
+        "00" => "晴",
+        "01" => "多云",
+        "02" => "阴",
+        "03" | "21" => "阵雨",
+        "04" => "雷阵雨",
+        "05" => "雷阵雨伴冰雹",
+        "06" | "40" => "雨夹雪",
+        "07" | "41" => "阵雪",
+        "08" | "42" => "小雪",
+        "09" | "43" => "中雪",
+        "10" | "44" => "大雪",
+        "11" | "45" => "暴雪",
+        "12" | "39" => "冻雨",
+        "13" | "46" => "小到中雨",
+        "14" | "47" => "中到大雨",
+        "15" | "48" => "大到暴雨",
+        "16" | "49" => "暴雨到大暴雨",
+        "17" | "50" => "大暴雨到特大暴雨",
+        "18" => "小到中雪",
+        "19" => "中到大雪",
+        "20" => "大雪到暴雪",
+        "22" => "大雨",
+        "23" => "暴雨",
+        "24" => "大暴雨",
+        "25" => "特大暴雨",
+        "26" | "53" | "54" => "霾",
+        "27" | "30" => "沙尘暴",
+        "28" => "扬沙",
+        "29" => "浮尘",
+        "31" => "强沙尘暴",
+        "32" | "34" | "35" | "38" => "雾",
+        "33" | "36" => "强浓雾",
+        "37" => "轻雾",
+        "51" | "52" => "大雾",
+        _ => "多云",
+    }
+}
+
+/// Turn official "MM/DD" forecast dates into ISO "YYYY-MM-DD", using the
+/// forecast publish timestamp (`YYYYMMDDHHMM`) as the year anchor.
+fn official_forecast_iso(mm_dd: &str, fctime: &str, today_iso: &str) -> String {
+    let mut parts = mm_dd.split('/');
+    let (Some(m), Some(d)) = (
+        parts.next().and_then(|x| x.trim().parse::<u32>().ok()),
+        parts.next().and_then(|x| x.trim().parse::<u32>().ok()),
+    ) else {
+        return String::new();
+    };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return String::new();
+    }
+    let anchor_year = fctime
+        .get(..4)
+        .and_then(|y| y.parse::<i32>().ok())
+        .or_else(|| today_iso.get(..4).and_then(|y| y.parse::<i32>().ok()))
+        .unwrap_or(2026);
+    let anchor_month = fctime.get(4..6).and_then(|x| x.parse::<u32>().ok());
+    let year = match anchor_month {
+        Some(am) if m + 6 < am => anchor_year + 1,
+        _ => anchor_year,
+    };
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 /// Beaufort wind level ("1级") to an approximate km/h value.
@@ -775,55 +1123,88 @@ fn china_wind_kmh(val: Option<&Value>) -> u16 {
     midpoints[level.min(midpoints.len() - 1)]
 }
 
-/// Parse the 中国天气网 / sojson payload into the app's snapshot model.
-pub fn parse_china_weather_payload(
+/// Parse the official 中国天气网 `weather_index` payload (`dataSK` + `fc` +
+/// `cityDZ`) into the app's snapshot model. Live observation and forecast come
+/// from the same response, so their timestamps cannot drift apart.
+pub fn parse_china_official_payload(
     body: &str,
     city: &str,
     region: &str,
     updated_unix: u64,
 ) -> Result<WeatherSnapshot, String> {
-    let v: Value = serde_json::from_str(body).map_err(|e| format!("china weather json: {e}"))?;
-    if v.get("status").and_then(|x| x.as_i64()) != Some(200) {
-        return Err("china weather status != 200".into());
-    }
-    let data = v.get("data").ok_or("china weather missing data")?;
-    let temp_c = json_f64(data.get("wendu")).ok_or("china weather missing wendu")?.round() as i32;
-    let humidity_pct = data
-        .get("shidu")
+    let sk = extract_js_object(body, "dataSK").ok_or("official weather missing dataSK")?;
+    let fc = extract_js_object(body, "fc").ok_or("official weather missing fc")?;
+    let days = fc.get("f").and_then(|x| x.as_array()).ok_or("official weather missing fc.f")?;
+    let today = days.first().ok_or("official weather empty fc.f")?;
+    let city_dz = extract_js_object(body, "cityDZ");
+
+    // Live observation with one decimal, e.g. "-4.7" or "-0.8".
+    let temp_c = json_f64(sk.get("temp")).ok_or("official weather missing temp")?;
+    let humidity_pct = sk
+        .get("SD")
         .and_then(|x| x.as_str())
         .and_then(|s| s.trim_end_matches('%').trim().parse::<f64>().ok())
         .map(|x| x.round().clamp(0.0, 100.0) as u8)
         .unwrap_or(0);
-    let forecast = data.get("forecast").and_then(|x| x.as_array()).ok_or("china weather missing forecast")?;
-    let today = forecast.first().ok_or("china weather empty forecast")?;
+    let wse_kmh = sk
+        .get("wse")
+        .and_then(|x| x.as_str())
+        .and_then(|s| china_temp(Some(&Value::String(s.to_string()))))
+        .map(|x| x.round().clamp(0.0, u16::MAX as f64) as u16);
+    let wind_kmh = wse_kmh.unwrap_or_else(|| china_wind_kmh(sk.get("WS")));
 
-    let update_time = v.get("time").and_then(|x| x.as_str()).unwrap_or("");
-    let hour = update_time.get(11..13).and_then(|h| h.trim().parse::<u32>().ok());
-    let is_day = hour.map(|h| (6..18).contains(&h)).unwrap_or(true);
-    let current_hour_iso = update_time
-        .get(..13)
-        .map(|s| s.replace(' ', "T"))
-        .unwrap_or_default();
+    let obs_time = sk.get("time").and_then(|x| x.as_str()).unwrap_or("");
+    let obs_hour = obs_time
+        .get(..2)
+        .and_then(|h| h.trim().parse::<u32>().ok());
+    let is_day = obs_hour.map(|h| (6..18).contains(&h)).unwrap_or(true);
+    let today_iso = forecast_today_iso(updated_unix, 8 * 3600);
+    let current_hour_iso = match obs_hour {
+        Some(h) => format!("{today_iso}T{h:02}"),
+        None => String::new(),
+    };
 
-    let condition_cn = today.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    let today_code = if is_day {
+        today.get("fa").and_then(|x| x.as_str()).unwrap_or("01")
+    } else {
+        today.get("fb").and_then(|x| x.as_str()).unwrap_or("00")
+    };
+    let condition_cn = china_weather_code_label(today_code);
     let (kind, condition) = map_china_condition(condition_cn, is_day);
-    let high_c = china_temp(today.get("high")).unwrap_or(temp_c);
-    let low_c = china_temp(today.get("low")).unwrap_or(temp_c);
-    let wind_kmh = china_wind_kmh(today.get("fl"));
 
+    // Clamp daily bounds to the live observation so a brief early-morning dip
+    // below the published forecast low never shows "current < L".
+    let mut high_c = china_temp(today.get("fc")).unwrap_or(temp_c).max(temp_c);
+    let mut low_c = china_temp(today.get("fd")).unwrap_or(temp_c).min(temp_c);
+
+    let fctime = city_dz
+        .as_ref()
+        .and_then(|d| d.get("fctime"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
     let mut daily_out = Vec::new();
-    for f in forecast.iter().take(6) {
-        let iso_date = f.get("ymd").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let label = f.get("week").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let d_high = china_temp(f.get("high")).unwrap_or(high_c);
-        let d_low = china_temp(f.get("low")).unwrap_or(low_c);
-        let d_cond = f.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    for (idx, f) in days.iter().take(6).enumerate() {
+        let iso_date = f
+            .get("fi")
+            .and_then(|x| x.as_str())
+            .map(|s| official_forecast_iso(s, fctime, &today_iso))
+            .unwrap_or_default();
+        let label = f.get("fj").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let d_high = china_temp(f.get("fc")).unwrap_or(high_c);
+        let d_low = china_temp(f.get("fd")).unwrap_or(low_c);
+        let d_cond = china_weather_code_label(f.get("fa").and_then(|x| x.as_str()).unwrap_or("01"));
         let (d_kind, _) = map_china_condition(d_cond, true);
+        if idx == 0 {
+            // Keep the row and the hero header consistent.
+            high_c = d_high.max(temp_c);
+            low_c = d_low.min(temp_c);
+        }
         daily_out.push(DailyForecast {
+            precip_prob_pct: 0,
             iso_date,
             label,
-            low_c: d_low,
-            high_c: d_high,
+            low_c: if idx == 0 { low_c } else { d_low },
+            high_c: if idx == 0 { high_c } else { d_high },
             kind: d_kind,
         });
     }
@@ -838,6 +1219,8 @@ pub fn parse_china_weather_payload(
         low_c,
         humidity_pct,
         wind_kmh,
+        uv_index: 0.0,
+        sunrise_label: String::new(),
         condition,
         kind,
         is_day,
@@ -856,7 +1239,7 @@ pub fn parse_china_weather_payload(
 /// Best-effort hourly band from the 中国天气网 3-hour forecast embedded in the
 /// weather1d page (`hour3data`). Returns None when unavailable so the caller can
 /// keep the domestic snapshot without hourly slots.
-fn fetch_china_hourly(code: &str, now_temp: i32, now_kind: WeatherKind) -> Option<Vec<HourlyForecast>> {
+fn fetch_china_hourly(code: &str, now_temp: f64, now_kind: WeatherKind) -> Option<Vec<HourlyForecast>> {
     let url = format!("https://www.weather.com.cn/weather1d/{code}.shtml");
     let resp = winhttp::request(
         "GET",
@@ -930,7 +1313,7 @@ fn fetch_china_hourly(code: &str, now_temp: i32, now_kind: WeatherKind) -> Optio
             .trim()
             .parse::<f64>()
             .ok()
-            .map(|x| x.round() as i32)
+            .map(round_temp1)
             .unwrap_or(now_temp);
         let h_is_day = code_word.starts_with('d');
         let (h_kind, _) = map_china_condition(parts[2], h_is_day);
@@ -947,13 +1330,15 @@ fn fetch_china_hourly(code: &str, now_temp: i32, now_kind: WeatherKind) -> Optio
 }
 
 fn fetch_china_weather(loc: &GeoLocation) -> Result<WeatherSnapshot, String> {
-    let code = china_city_code(loc).ok_or_else(|| "no domestic station for location".to_string())?;
-    // sojson only serves this endpoint over plain HTTP (HTTPS returns no response).
-    let url = format!("http://t.weather.sojson.com/api/weather/city/{code}");
+    let code = resolve_china_station_code(loc)
+        .ok_or_else(|| "no domestic station for location".to_string())?;
+    // Official weather.com.cn aggregate endpoint: live observation (dataSK)
+    // and daily forecast (fc) come from the same update cycle.
+    let url = format!("https://d1.weather.com.cn/weather_index/{code}.html");
     let resp = winhttp::request(
         "GET",
         &url,
-        &[("User-Agent", "Mozilla/5.0"), ("Referer", "http://www.weather.com.cn/")],
+        &[("User-Agent", "Mozilla/5.0"), ("Referer", "https://www.weather.com.cn/")],
         None,
     )?;
     if resp.status < 200 || resp.status >= 300 {
@@ -963,8 +1348,8 @@ fn fetch_china_weather(loc: &GeoLocation) -> Result<WeatherSnapshot, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut snap = parse_china_weather_payload(&resp.body, &loc.city, &loc.region, now_unix)?;
-    if let Some(hourly) = fetch_china_hourly(code, snap.temp_c, snap.kind) {
+    let mut snap = parse_china_official_payload(&resp.body, &loc.city, &loc.region, now_unix)?;
+    if let Some(hourly) = fetch_china_hourly(&code, snap.temp_c, snap.kind) {
         snap.hourly = hourly;
     }
     Ok(snap)
@@ -972,7 +1357,7 @@ fn fetch_china_weather(loc: &GeoLocation) -> Result<WeatherSnapshot, String> {
 
 fn fetch_open_meteo_weather(loc: &GeoLocation, is_custom: bool) -> Result<WeatherSnapshot, String> {
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=6",
+        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day,uv_index&hourly=temperature_2m,weather_code,is_day&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,precipitation_probability_max&timezone=auto&forecast_days=7",
         loc.lat, loc.lon
     );
     let resp = winhttp::request("GET", &url, &[], None)?;
@@ -1160,7 +1545,63 @@ fn zh_name(name: &str) -> String {
         .unwrap_or_else(|| name.trim().to_string())
 }
 
+/// Query the Windows location provider (Wi-Fi / cell / GPS) for a device-level
+/// coordinate. Unlike IP geolocation, this can distinguish districts such as 房山
+/// from the Beijing city center. Returns None when unavailable, denied or coarse.
+fn windows_device_location() -> Option<(f64, f64)> {
+    use windows::Devices::Geolocation::{Geolocator, PositionAccuracy};
+    use windows::Foundation::TimeSpan;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let initialized = hr.is_ok();
+    let result = (|| -> Option<(f64, f64)> {
+        let locator = Geolocator::new().ok()?;
+        locator.SetDesiredAccuracy(PositionAccuracy::High).ok()?;
+        let op = locator
+            .GetGeopositionAsyncWithAgeAndTimeout(
+                TimeSpan { Duration: 0 },
+                TimeSpan { Duration: 6 * 10_000_000 },
+            )
+            .ok()?;
+        let pos = op.get().ok()?;
+        let coord = pos.Coordinate().ok()?;
+        let accuracy = coord.Accuracy().unwrap_or(0.0);
+        if accuracy > 25_000.0 {
+            return None; // too coarse to distinguish districts; prefer IP lookup
+        }
+        let point = coord.Point().ok()?;
+        let p = point.Position().ok()?;
+        let (lat, lon) = (p.Latitude, p.Longitude);
+        if !lat.is_finite() || !lon.is_finite() || (lat.abs() < 1e-6 && lon.abs() < 1e-6) {
+            return None;
+        }
+        Some((lat, lon))
+    })();
+    if initialized {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
 fn fetch_location() -> Result<GeoLocation, String> {
+    if let Some((lat, lon)) = windows_device_location() {
+        let probe = GeoLocation {
+            city: String::new(),
+            region: String::new(),
+            lat,
+            lon,
+        };
+        if let Some(station) = china_station(&probe) {
+            return Ok(GeoLocation {
+                city: station.name.to_string(),
+                region: station.region.to_string(),
+                lat,
+                lon,
+            });
+        }
+    }
+
     if let Ok(resp) = winhttp::request("GET", "https://ipwho.is/", &[], None) {
         if resp.status >= 200 && resp.status < 300 {
             if let Ok(loc) = parse_ipwhois(&resp.body) {
@@ -1374,12 +1815,12 @@ pub fn parse_open_meteo_payload(
     let temp_c = current
         .get("temperature_2m")
         .and_then(|x| x.as_f64())
-        .ok_or("missing temperature_2m")?
-        .round() as i32;
+        .ok_or("missing temperature_2m")
+        .map(round_temp1)?;
     let feels_like_c = current
         .get("apparent_temperature")
         .and_then(|x| x.as_f64())
-        .map(|x| x.round() as i32)
+        .map(round_temp1)
         .unwrap_or(temp_c);
     let humidity_pct = current
         .get("relative_humidity_2m")
@@ -1409,19 +1850,24 @@ pub fn parse_open_meteo_payload(
     let (kind, condition_label) = map_wmo_code(wmo, is_day);
 
     let daily = v.get("daily");
+    let uv_index = current["uv_index"].as_f64().unwrap_or_default().max(0.0) as f32;
+    let sunrise_label = v["daily"]["sunrise"][0]
+        .as_str()
+        .and_then(sunrise_time)
+        .unwrap_or_default();
     let high_c = daily
         .and_then(|d| d.get("temperature_2m_max"))
         .and_then(|a| a.as_array())
         .and_then(|a| a.first())
         .and_then(|x| x.as_f64())
-        .map(|x| x.round() as i32)
+        .map(round_temp1)
         .unwrap_or(temp_c);
     let low_c = daily
         .and_then(|d| d.get("temperature_2m_min"))
         .and_then(|a| a.as_array())
         .and_then(|a| a.first())
         .and_then(|x| x.as_f64())
-        .map(|x| x.round() as i32)
+        .map(round_temp1)
         .unwrap_or(temp_c);
 
     let current_hour_iso = current
@@ -1457,7 +1903,7 @@ pub fn parse_open_meteo_payload(
                 let time_str = times[idx].as_str().unwrap_or("");
                 let h_temp = temps[idx]
                     .as_f64()
-                    .map(|x| x.round() as i32)
+                    .map(round_temp1)
                     .unwrap_or(temp_c);
                 let h_code = codes
                     .and_then(|c| c.get(idx))
@@ -1493,16 +1939,16 @@ pub fn parse_open_meteo_payload(
         let codes = d.get("weather_code").and_then(|x| x.as_array());
 
         if let (Some(times), Some(mins), Some(maxs)) = (times, mins, maxs) {
-            let count = times.len().min(mins.len()).min(maxs.len()).min(6);
+            let count = times.len().min(mins.len()).min(maxs.len()).min(7);
             for idx in 0..count {
                 let date_str = times[idx].as_str().unwrap_or("");
                 let d_low = mins[idx]
                     .as_f64()
-                    .map(|x| x.round() as i32)
+                    .map(round_temp1)
                     .unwrap_or(temp_c);
                 let d_high = maxs[idx]
                     .as_f64()
-                    .map(|x| x.round() as i32)
+                    .map(round_temp1)
                     .unwrap_or(temp_c);
                 let d_code = codes
                     .and_then(|c| c.get(idx))
@@ -1516,6 +1962,11 @@ pub fn parse_open_meteo_payload(
                     short_weekday_from_iso(date_str).to_string()
                 };
                 daily_out.push(DailyForecast {
+                    precip_prob_pct: d["precipitation_probability_max"][idx]
+                        .as_f64()
+                        .unwrap_or_default()
+                        .round()
+                        .clamp(0.0, 100.0) as u8,
                     iso_date,
                     label,
                     low_c: d_low,
@@ -1536,6 +1987,8 @@ pub fn parse_open_meteo_payload(
         low_c,
         humidity_pct,
         wind_kmh,
+        uv_index,
+        sunrise_label,
         condition: condition_label.to_string(),
         kind,
         is_day,
@@ -1627,10 +2080,10 @@ mod tests {
 
         assert_eq!(snap.city, "Taipei");
         assert_eq!(snap.region, "Taipei City");
-        assert_eq!(snap.temp_c, 19);
-        assert_eq!(snap.feels_like_c, 17);
-        assert_eq!(snap.high_c, 23);
-        assert_eq!(snap.low_c, 14);
+        assert_eq!(snap.temp_c, 18.6);
+        assert_eq!(snap.feels_like_c, 17.2);
+        assert_eq!(snap.high_c, 23.4);
+        assert_eq!(snap.low_c, 14.1);
         assert_eq!(snap.humidity_pct, 74);
         assert_eq!(snap.wind_kmh, 12);
         assert_eq!(snap.condition, "Partly Cloudy");
@@ -1644,23 +2097,23 @@ mod tests {
 
         assert_eq!(snap.hourly.len(), 5);
         assert_eq!(snap.hourly[0].label, "Now");
-        assert_eq!(snap.hourly[0].temp_c, 19);
+        assert_eq!(snap.hourly[0].temp_c, 18.6);
         assert_eq!(snap.hourly[0].kind, WeatherKind::PartlyCloudyNight);
 
         assert_eq!(snap.hourly[1].label, "11 PM");
-        assert_eq!(snap.hourly[1].temp_c, 18);
+        assert_eq!(snap.hourly[1].temp_c, 17.9);
         assert_eq!(snap.hourly[1].kind, WeatherKind::ClearNight);
 
         assert_eq!(snap.hourly[2].label, "12 AM");
-        assert_eq!(snap.hourly[2].temp_c, 17);
+        assert_eq!(snap.hourly[2].temp_c, 17.1);
         assert_eq!(snap.hourly[2].kind, WeatherKind::ClearNight);
 
         assert_eq!(snap.hourly[3].label, "1 AM");
-        assert_eq!(snap.hourly[3].temp_c, 16);
+        assert_eq!(snap.hourly[3].temp_c, 16.4);
         assert_eq!(snap.hourly[3].kind, WeatherKind::Fog);
 
         assert_eq!(snap.hourly[4].label, "2 AM");
-        assert_eq!(snap.hourly[4].temp_c, 16);
+        assert_eq!(snap.hourly[4].temp_c, 15.8);
         assert_eq!(snap.hourly[4].kind, WeatherKind::Rain);
     }
 
@@ -1714,45 +2167,65 @@ mod tests {
     }
 
     #[test]
-    fn parses_china_weather_payload_into_snapshot() {
-        let body = r#"{
-            "status": 200,
-            "time": "2026-12-21 20:16:56",
-            "cityInfo": {"city": "北京市", "citykey": "101010100", "parent": "北京"},
-            "data": {
-                "shidu": "38%",
-                "wendu": "-2.6",
-                "forecast": [
-                    {"date":"21","high":"高温 3℃","low":"低温 -8℃","ymd":"2026-12-21","week":"星期一","fl":"1级","type":"晴"},
-                    {"date":"22","high":"高温 5℃","low":"低温 -7℃","ymd":"2026-12-22","week":"星期二","fl":"2级","type":"多云"},
-                    {"date":"23","high":"高温 2℃","low":"低温 -6℃","ymd":"2026-12-23","week":"星期三","fl":"3级","type":"小雪"}
-                ]
-            }
-        }"#;
-        let snap = parse_china_weather_payload(body, "北京", "北京", 1_700_000_000)
-            .expect("china payload should parse");
+    fn parses_china_official_payload_into_snapshot() {
+        let body = r#"
+var cityDZ ={"weatherinfo":{"city":"北京","temp":"0","tempn":"-4","fctime":"202612230800"}};
+var dataSK ={"nameen":"fangshan","cityname":"房山","city":"101011200","temp":"-4.7","WD":"西南风","WS":"2级","wse":"6km\/h","SD":"94%","time":"09:05","weather":"霾","date":"12月23日(星期三)"};
+var fc ={"f":[{"fa":"01","fb":"00","fc":"6","fd":"-5","fe":"南风","fg":"<3级","fi":"12\/23","fj":"今天"},{"fa":"02","fb":"01","fc":"0","fd":"-6","fi":"12\/24","fj":"星期四"},{"fa":"00","fb":"00","fc":"0","fd":"-9","fi":"12\/25","fj":"星期五"},{"fa":"00","fb":"01","fc":"-2","fd":"-10","fi":"12\/26","fj":"星期六"},{"fa":"00","fb":"00","fc":"1","fd":"-9","fi":"12\/27","fj":"星期日"}]};
+"#;
+        // 2026-12-23 09:20 CST = 2026-12-23 01:20 UTC
+        let snap = parse_china_official_payload(body, "房山", "北京", 1_797_988_800)
+            .expect("official payload should parse");
         assert_eq!(snap.source, WeatherSource::ChinaWeather);
-        assert_eq!(snap.city, "北京");
-        assert_eq!(snap.temp_c, -3);
-        assert_eq!(snap.humidity_pct, 38);
-        assert_eq!(snap.high_c, 3);
-        assert_eq!(snap.low_c, -8);
-        assert_eq!(snap.condition, "晴");
-        assert!(!snap.is_day, "20:16 is night");
-        assert_eq!(snap.current_hour_iso, "2026-12-21T20");
+        assert_eq!(snap.city, "房山");
+        assert_eq!(snap.temp_c, -4.7);
+        assert_eq!(snap.feels_like_c, -4.7);
+        assert_eq!(snap.humidity_pct, 94);
+        assert_eq!(snap.wind_kmh, 6);
+        assert_eq!(snap.high_c, 6.0);
+        assert_eq!(snap.low_c, -5.0);
+        assert_eq!(snap.condition, "多云");
+        assert_eq!(snap.kind, WeatherKind::PartlyCloudyDay);
+        assert!(snap.is_day, "09:05 is daytime");
+        assert_eq!(snap.current_hour_iso, "2026-12-23T09");
         assert_eq!(snap.utc_offset_secs, 8 * 3600);
-        assert_eq!(snap.daily.len(), 3);
-        assert_eq!(snap.daily[0].iso_date, "2026-12-21");
-        assert_eq!(snap.daily[0].label, "星期一");
-        assert_eq!(snap.daily[0].high_c, 3);
-        assert_eq!(snap.daily[2].kind, WeatherKind::Snow);
+        assert_eq!(snap.daily.len(), 5);
+        assert_eq!(snap.daily[0].iso_date, "2026-12-23");
+        assert_eq!(snap.daily[0].high_c, 6.0);
+        assert_eq!(snap.daily[0].low_c, -5.0);
+        assert_eq!(snap.daily[4].iso_date, "2026-12-27");
+        assert_eq!(snap.daily[4].low_c, -9.0);
         assert!(snap.has_data);
     }
 
     #[test]
-    fn china_weather_rejects_non_200_status() {
-        let body = r#"{"status": 404, "data": {}}"#;
-        assert!(parse_china_weather_payload(body, "x", "y", 1).is_err());
+    fn china_official_clamps_live_temp_into_daily_bounds() {
+        let body = r#"
+var cityDZ ={"weatherinfo":{"fctime":"202612230800"}};
+var dataSK ={"temp":"-5.6","SD":"94%","WS":"2级","time":"09:00"};
+var fc ={"f":[{"fa":"01","fb":"00","fc":"6","fd":"-5","fi":"12\/23","fj":"今天"}]};
+"#;
+        let snap = parse_china_official_payload(body, "房山", "北京", 1_797_988_800).unwrap();
+        assert_eq!(snap.temp_c, -5.6);
+        assert_eq!(snap.low_c, -5.6);
+        assert_eq!(snap.high_c, 6.0);
+        assert_eq!(snap.daily[0].low_c, -5.6);
+        assert!(snap.low_c <= snap.temp_c && snap.temp_c <= snap.high_c);
+    }
+
+    #[test]
+    fn china_official_rejects_missing_blocks() {
+        assert!(parse_china_official_payload("var dataSK={};", "x", "y", 1).is_err());
+        assert!(parse_china_official_payload("var fc ={\"f\":[]};", "x", "y", 1).is_err());
+    }
+
+    #[test]
+    fn formats_temperature_with_one_decimal() {
+        assert_eq!(fmt_temp(-5.6), "-5.6");
+        assert_eq!(fmt_temp(-9.0), "-9.0");
+        assert_eq!(fmt_temp(0.0), "0.0");
+        assert_eq!(fmt_temp(-4.74), "-4.7");
+        assert_eq!(fmt_temp(5.66), "5.7");
     }
 
     #[test]
@@ -1780,9 +2253,10 @@ mod tests {
 
     #[test]
     fn extracts_signed_china_temperatures() {
-        assert_eq!(china_temp(Some(&json!("高温 3℃"))), Some(3));
-        assert_eq!(china_temp(Some(&json!("低温 -8℃"))), Some(-8));
-        assert_eq!(china_temp(Some(&json!("低温 0℃"))), Some(0));
+        assert_eq!(china_temp(Some(&json!("高温 3℃"))), Some(3.0));
+        assert_eq!(china_temp(Some(&json!("低温 -8℃"))), Some(-8.0));
+        assert_eq!(china_temp(Some(&json!("低温 0℃"))), Some(0.0));
+        assert_eq!(china_temp(Some(&json!("-5.6"))), Some(-5.6));
         assert_eq!(china_temp(None), None);
     }
 
@@ -1841,24 +2315,26 @@ mod tests {
         let snap = parse_open_meteo_payload(payload, "Taipei", "Taipei City", 1795876500)
             .expect("payload should parse");
 
-        assert_eq!(snap.daily.len(), 6);
+        assert_eq!(snap.daily.len(), 7);
         assert_eq!(
             snap.daily[0],
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-28".to_string(),
                 label: "Today".to_string(),
-                low_c: 14,
-                high_c: 23,
+                low_c: 14.1,
+                high_c: 23.4,
                 kind: WeatherKind::PartlyCloudyDay,
             }
         );
         assert_eq!(
             snap.daily[1],
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-29".to_string(),
                 label: "Sun".to_string(),
-                low_c: 15,
-                high_c: 25,
+                low_c: 15.2,
+                high_c: 24.6,
                 kind: WeatherKind::ClearDay,
             }
         );
@@ -1892,6 +2368,8 @@ mod tests {
         let cached: WeatherSnapshot =
             serde_json::from_str(old_cache_json).expect("old cache without daily should deserialize");
         assert!(cached.daily.is_empty());
+        assert_eq!(cached.uv_index, 0.0);
+        assert!(cached.sunrise_label.is_empty());
         assert_eq!(cached.city, "Taipei");
     }
 
@@ -1899,24 +2377,27 @@ mod tests {
     fn midnight_rollover_filters_past_days_and_promotes_new_today() {
         let daily = vec![
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-28".to_string(),
                 label: "Today".to_string(),
-                low_c: 14,
-                high_c: 23,
+                low_c: 14.0,
+                high_c: 23.0,
                 kind: WeatherKind::PartlyCloudyDay,
             },
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-29".to_string(),
                 label: "Sun".to_string(),
-                low_c: 15,
-                high_c: 25,
+                low_c: 15.0,
+                high_c: 25.0,
                 kind: WeatherKind::ClearDay,
             },
             DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-11-30".to_string(),
                 label: "Mon".to_string(),
-                low_c: 13,
-                high_c: 20,
+                low_c: 13.0,
+                high_c: 20.0,
                 kind: WeatherKind::Rain,
             },
         ];
@@ -1931,10 +2412,11 @@ mod tests {
 
         // Legacy cached entries without iso_date fall back to stored label
         let legacy = DailyForecast {
+            precip_prob_pct: 0,
             iso_date: String::new(),
             label: "Today".to_string(),
-            low_c: 14,
-            high_c: 23,
+            low_c: 14.0,
+            high_c: 23.0,
             kind: WeatherKind::ClearDay,
         };
         assert_eq!(display_daily_label(&legacy, "2026-11-29"), "Today");
@@ -2129,19 +2611,20 @@ mod tests {
             let mut guard = svc.state.lock().unwrap();
             guard.city = "Manila".into();
             guard.region = "Metro Manila".into();
-            guard.temp_c = 32;
-            guard.feels_like_c = 36;
+            guard.temp_c = 32.0;
+            guard.feels_like_c = 36.0;
             guard.has_data = true;
             guard.hourly.push(HourlyForecast {
                 label: "2 PM".into(),
-                temp_c: 32,
+                temp_c: 32.0,
                 kind: WeatherKind::ClearDay,
             });
             guard.daily.push(DailyForecast {
+                precip_prob_pct: 0,
                 iso_date: "2026-12-09".into(),
                 label: "Today".into(),
-                low_c: 26,
-                high_c: 33,
+                low_c: 26.0,
+                high_c: 33.0,
                 kind: WeatherKind::ClearDay,
             });
         }
@@ -2160,7 +2643,7 @@ mod tests {
         assert!(!snap.has_data);
         assert!(snap.hourly.is_empty());
         assert!(snap.daily.is_empty());
-        assert_eq!(snap.temp_c, 0);
+        assert_eq!(snap.temp_c, 0.0);
         assert_eq!(snap.city, "Tokyo");
         assert_eq!(snap.region, "Kanto");
         assert!(snap.loading);
@@ -2170,7 +2653,7 @@ mod tests {
         // A stale in-flight fetch (both Ok and Err) from Manila's generation MUST be ignored
         let stale_ok = WeatherSnapshot {
             city: "Manila".into(),
-            temp_c: 33,
+            temp_c: 33.0,
             has_data: true,
             ..Default::default()
         };
@@ -2240,5 +2723,92 @@ mod tests {
         assert_eq!(st.query, "Tok");
         assert!(st.results.is_empty());
         assert!(st.version > 3);
+    }
+
+    /// Network smoke check: `cargo test -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires live network"]
+    fn official_china_weather_live_is_self_consistent() {
+        let loc = GeoLocation {
+            city: "北京".into(),
+            region: "北京".into(),
+            lat: 39.9042,
+            lon: 116.4074,
+        };
+        let snap = fetch_china_weather(&loc).expect("official endpoint should respond");
+        eprintln!(
+            "live weather: {} {}°, H:{}° L:{}°, humidity {}%, wind {} km/h, hourly {}, daily {}",
+            snap.city,
+            fmt_temp(snap.temp_c),
+            fmt_temp(snap.high_c),
+            fmt_temp(snap.low_c),
+            snap.humidity_pct,
+            snap.wind_kmh,
+            snap.hourly.len(),
+            snap.daily.len()
+        );
+        assert_eq!(snap.source, WeatherSource::ChinaWeather);
+        assert!(snap.low_c <= snap.temp_c && snap.temp_c <= snap.high_c);
+        assert!(snap.hourly.len() >= 2);
+        assert!(snap.daily.len() >= 2);
+    }
+
+    #[test]
+    fn resolves_beijing_district_stations_by_name_and_coords() {
+        let fangshan = GeoLocation {
+            city: "房山".into(),
+            region: "北京".into(),
+            lat: 39.7586,
+            lon: 116.1392,
+        };
+        assert_eq!(china_city_code(&fangshan), Some("101011200"));
+        let compound = GeoLocation {
+            city: "北京市房山区".into(),
+            region: "北京".into(),
+            lat: 39.9075,
+            lon: 116.3972,
+        };
+        assert_eq!(china_city_code(&compound), Some("101011200"));
+        let gps_fangshan = GeoLocation {
+            city: String::new(),
+            region: String::new(),
+            lat: 39.74,
+            lon: 116.13,
+        };
+        assert_eq!(china_city_code(&gps_fangshan), Some("101011200"));
+        let gps_city_center = GeoLocation {
+            city: String::new(),
+            region: String::new(),
+            lat: 39.9075,
+            lon: 116.3972,
+        };
+        assert_eq!(china_city_code(&gps_city_center), Some("101010100"));
+    }
+
+    /// Live check of the Windows location provider and district station resolution:
+    /// `cargo test windows_device_location_reports_actual_coordinates -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires Windows location service"]
+    fn windows_device_location_reports_actual_coordinates() {
+        let loc = windows_device_location().expect("Windows location provider should respond");
+        let probe = GeoLocation {
+            city: String::new(),
+            region: String::new(),
+            lat: loc.0,
+            lon: loc.1,
+        };
+        let station = china_station(&probe).expect("nearby domestic station");
+        eprintln!(
+            "device location: {:.5}, {:.5} -> {} {} ({})",
+            loc.0, loc.1, station.name, station.region, station.code
+        );
+        let snap = fetch_china_weather(&probe).expect("official endpoint should respond");
+        eprintln!(
+            "local weather: {} {}°, H:{}° L:{}°",
+            snap.city,
+            fmt_temp(snap.temp_c),
+            fmt_temp(snap.high_c),
+            fmt_temp(snap.low_c)
+        );
     }
 }

@@ -402,11 +402,15 @@ fn rebuild_from_sources(state: &mut PlayerState, sources: Vec<PathBuf>) {
     state.status.track_list = state.tracks.clone();
 }
 
-fn reload_library(state: &mut PlayerState, dir: Option<String>) {
-    let dir = dir.and_then(|d| {
+fn normalize_library_dir(dir: Option<String>) -> Option<PathBuf> {
+    dir.and_then(|d| {
         let d = d.trim().to_string();
         if d.is_empty() { None } else { Some(PathBuf::from(d)) }
-    });
+    })
+}
+
+fn reload_library(state: &mut PlayerState, dir: Option<String>) {
+    let dir = normalize_library_dir(dir);
     state.dir = dir.clone();
     let mut sources = load_sources();
     if let Some(p) = &dir {
@@ -455,7 +459,13 @@ impl FolderPlayer {
 
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    PlayerMsg::SetLibraryDir(ref dir) => reload_library(&mut state, dir.clone()),
+                    PlayerMsg::SetLibraryDir(ref dir) => {
+                        // 目录未变化时不重载曲库，避免保存任何无关设置
+                        //（例如切换界面语言）都把正在播放的歌曲停掉。
+                        if normalize_library_dir(dir.clone()) != state.dir {
+                            reload_library(&mut state, dir.clone());
+                        }
+                    }
                     PlayerMsg::EnqueuePaths(ref paths) => {
                         let mut sources = state.sources.clone();
                         let mut added = false;
@@ -528,8 +538,22 @@ impl FolderPlayer {
                         if state.tracks.is_empty() {
                             continue;
                         }
-                        state.seek_offset = 0.0;
-                        play_current(&mut state, secs);
+                        let target = secs.clamp(0.0, state.status.duration_secs.max(0.0));
+                        // 优先让现有 Sink 原地跳转，避免重新打开解码器带来的卡顿/断音
+                        let seeked = state.sink.as_ref().is_some_and(|(_, sink)| {
+                            sink.try_seek(std::time::Duration::from_secs_f64(target))
+                                .is_ok()
+                        });
+                        if seeked {
+                            state.seek_offset = target;
+                            state.status.paused_secs = target;
+                            if state.status.is_playing {
+                                state.status.started_at = Some(Instant::now());
+                            }
+                        } else {
+                            state.seek_offset = 0.0;
+                            play_current(&mut state, target);
+                        }
                     }
                     PlayerMsg::PlayIndex(index) => {
                         if state.tracks.is_empty() || index >= state.tracks.len() {

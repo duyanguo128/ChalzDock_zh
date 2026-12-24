@@ -168,16 +168,16 @@ fn parse_run_mru_values(order: &str, values: &BTreeMap<u8, String>) -> Vec<Strin
 pub fn execute_run_command(raw_input: &str, as_admin: bool) -> Result<(), String> {
     let input = raw_input.trim();
     if input.is_empty() {
-        return Err(tr!("Enter a command to run.").into());
+        return Err("Enter a command to run.".into());
     }
     if input.contains('\0') {
-        return Err(tr!("The command contains an invalid character.").into());
+        return Err("The command contains an invalid character.".into());
     }
 
     let expanded = expand_environment_strings(input)?;
     let (target, args) = split_command_and_args(&expanded);
     if target.is_empty() {
-        return Err(tr!("Enter a valid program, file, folder, or URL.").into());
+        return Err("Enter a valid program, file, folder, or URL.".into());
     }
     let target = wide(target);
     let args_wide = wide(args);
@@ -199,11 +199,13 @@ pub fn execute_run_command(raw_input: &str, as_admin: bool) -> Result<(), String
     };
     match result.0 as isize {
         code if code > 32 => Ok(()),
-        2 => Err(tr!("File not found.").into()),
-        3 => Err(tr!("Path not found.").into()),
-        5 => Err(tr!("Access denied or elevation cancelled.").into()),
-        31 => Err(tr!("No app is associated with this file.").into()),
-        code => Err(tr!("Windows could not run this command (error {code}).").replace("{code}", &code.to_string())),
+        2 => Err("File not found.".into()),
+        3 => Err("Path not found.".into()),
+        5 => Err("Access denied or elevation cancelled.".into()),
+        31 => Err("No app is associated with this file.".into()),
+        code => Err(format!(
+            "Windows could not run this command (error {code})."
+        )),
     }
 }
 
@@ -221,11 +223,11 @@ fn expand_environment_strings(input: &str) -> Result<String, String> {
             unsafe { ExpandEnvironmentStringsW(source, PWSTR(expanded.as_mut_ptr()), size) };
         if result != 0 && result <= size {
             return String::from_utf16(&expanded[..result as usize - 1])
-                .map_err(|_| tr!("The expanded command contains invalid text.").into());
+                .map_err(|_| "The expanded command contains invalid text.".into());
         }
         size = result;
     }
-    Err(tr!("Windows could not expand the environment variables.").into())
+    Err("Windows could not expand the environment variables.".into())
 }
 
 fn split_command_and_args(input: &str) -> (&str, &str) {

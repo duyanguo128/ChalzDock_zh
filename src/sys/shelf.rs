@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc::Sender, Arc};
 
 use windows::core::{w, Error, Result};
-use windows::Win32::Foundation::{GlobalFree, E_POINTER, HANDLE, HGLOBAL, HWND, POINTL};
+use windows::Win32::Foundation::{GlobalFree, E_ABORT, E_POINTER, HANDLE, HGLOBAL, HWND, POINTL};
 use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB};
 use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::{
@@ -29,7 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HW
 
 use crate::shell::icons::{extract_icon, RawIcon};
 
-pub const MAX_SHELF_ITEMS: usize = 10;
+pub const MAX_SHELF_ITEMS: usize = 40;
+pub const MAX_SHELF_IMAGE_ITEMS: usize = 8;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
 const MAX_PREVIEW_CHARS: usize = 96;
 const MAX_THUMB_EDGE: u32 = 44;
@@ -64,8 +65,58 @@ pub struct ShelfItem {
     pub kind: ShelfKind,
     pub hash: u64,
     pub meta_label: String,
+    pub pinned: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardFilter {
+    All,
+    Text,
+    Images,
+    Files,
+    Pinned,
+}
+
+impl ClipboardFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Text,
+        Self::Images,
+        Self::Files,
+        Self::Pinned,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Text => "Text",
+            Self::Images => "Images",
+            Self::Files => "Files",
+            Self::Pinned => "Pinned",
+        }
+    }
+}
+
+fn matches_filter(item: &ShelfItem, filter: ClipboardFilter, query: &str) -> bool {
+    let included = match filter {
+        ClipboardFilter::All => true,
+        ClipboardFilter::Pinned => item.pinned,
+        ClipboardFilter::Text => matches!(item.kind, ShelfKind::Text { .. }),
+        ClipboardFilter::Images => matches!(item.kind, ShelfKind::Image { .. }),
+        ClipboardFilter::Files => matches!(item.kind, ShelfKind::File { .. }),
+    };
+    if !included || query.is_empty() {
+        return included;
+    }
+    let contains = |s: &str| s.to_lowercase().contains(query);
+    match &item.kind {
+        ShelfKind::Text { preview, full } => contains(preview) || contains(full),
+        ShelfKind::File { name, path, .. } => contains(name) || contains(path),
+        ShelfKind::Image { .. } => "image".contains(query) || contains(&item.meta_label),
+    }
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum ShelfDragEvent {
     DragEnter,
@@ -73,13 +124,20 @@ pub enum ShelfDragEvent {
     Drop(Vec<PathBuf>),
 }
 
+#[cfg(test)]
+type ClipboardWriter = fn(u32, &[u8]) -> Result<u32>;
+
 #[derive(Default)]
 pub struct ShelfStore {
     items: Vec<ShelfItem>,
+    // Copy order across both groups lets unpinning restore an item's true position.
+    recency: Vec<u64>,
     version: u64,
     next_id: u64,
     last_seen_seq: Option<u32>,
     ignore_seq: Option<u32>,
+    #[cfg(test)]
+    clipboard_writer: Option<ClipboardWriter>,
 }
 
 impl ShelfStore {
@@ -96,10 +154,17 @@ impl ShelfStore {
     }
 
     pub fn push_text(&mut self, text: &str) -> bool {
+        let before = self.version;
+        self.push_text_with_id(text);
+        self.version != before
+    }
+
+    /// Returns the exact clip to copy, even for a duplicate behind pinned items.
+    pub fn push_text_with_id(&mut self, text: &str) -> Option<u64> {
         let text = &text[..text.floor_char_boundary(MAX_TEXT_BYTES)];
         let preview = text_preview(text);
         if preview.is_empty() {
-            return false;
+            return None;
         }
 
         let hash = hash_value(&(CF_UNICODETEXT.0, text));
@@ -107,18 +172,20 @@ impl ShelfStore {
             hash,
             |kind| matches!(kind, ShelfKind::Text { full, .. } if full == text),
         ) {
-            return self.move_to_front(index);
+            let id = self.items[index].id;
+            self.move_to_front(index);
+            return Some(id);
         }
 
-        self.insert(
+        self.make_room(false)?;
+        Some(self.insert(
             ShelfKind::Text {
                 preview,
                 full: text.to_owned(),
             },
             hash,
             format!("{} chars", text.chars().count()),
-        );
-        true
+        ))
     }
 
     pub fn push_image(
@@ -130,24 +197,59 @@ impl ShelfStore {
         thumb_w: u32,
         thumb_h: u32,
     ) -> bool {
+        let before = self.version;
+        self.push_image_with_id(width, height, dib_bytes, thumb_bgra, thumb_w, thumb_h);
+        self.version != before
+    }
+
+    /// A fully pinned shelf or image quota can reject a new snip.
+    pub fn push_image_with_id(
+        &mut self,
+        width: u32,
+        height: u32,
+        dib_bytes: Vec<u8>,
+        thumb_bgra: Vec<u8>,
+        thumb_w: u32,
+        thumb_h: u32,
+    ) -> Option<u64> {
+        self.try_push_image(width, height, dib_bytes, thumb_bgra, thumb_w, thumb_h)
+            .ok()
+    }
+
+    // Return the original DIB on rejection so a snip can still be copied without cloning it.
+    fn try_push_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        dib_bytes: Vec<u8>,
+        thumb_bgra: Vec<u8>,
+        thumb_w: u32,
+        thumb_h: u32,
+    ) -> std::result::Result<u64, Vec<u8>> {
         if width == 0
             || height == 0
             || dib_bytes.is_empty()
+            || dib_bytes.len() > MAX_IMAGE_DIB_BYTES
             || !(1..=MAX_THUMB_EDGE).contains(&thumb_w)
             || !(1..=MAX_THUMB_EDGE).contains(&thumb_h)
             || thumb_bgra.len() != (thumb_w * thumb_h * 4) as usize
         {
-            return false;
+            return Err(dib_bytes);
         }
 
         let hash = hash_value(&(CF_DIB.0, &dib_bytes));
         if let Some(index) = self.find_matching(hash, |kind| {
             matches!(kind, ShelfKind::Image { dib_bytes: stored, .. } if *stored == dib_bytes)
         }) {
-            return self.move_to_front(index);
+            let id = self.items[index].id;
+            self.move_to_front(index);
+            return Ok(id);
         }
 
-        self.insert(
+        if self.make_room(true).is_none() {
+            return Err(dib_bytes);
+        }
+        Ok(self.insert(
             ShelfKind::Image {
                 width,
                 height,
@@ -158,8 +260,7 @@ impl ShelfStore {
             },
             hash,
             format!("{width} × {height}"),
-        );
-        true
+        ))
     }
 
     pub fn push_files(&mut self, paths: &[PathBuf]) -> usize {
@@ -200,6 +301,9 @@ impl ShelfStore {
                     self.bump_version();
                 }
             } else {
+                if self.make_room(false).is_none() {
+                    continue;
+                }
                 let name = path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -222,11 +326,97 @@ impl ShelfStore {
         staged_paths.len()
     }
 
+    /// Inserts or refreshes a file item using already-known metadata without
+    /// performing synchronous filesystem or shell icon I/O on the UI thread.
+    /// Returns the Shelf item ID when inserted or matched.
+    pub fn push_known_file(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        size_bytes: u64,
+        icon: Option<RawIcon>,
+    ) -> Option<u64> {
+        let path_text = path.to_string_lossy().into_owned();
+        if path_text.trim().is_empty() {
+            return None;
+        }
+        let path_key = path_text.to_lowercase();
+        let hash = hash_value(&(CF_HDROP.0, &path_key));
+        if let Some(index) = self.find_matching(hash, |kind| {
+            matches!(kind, ShelfKind::File { path, .. } if path.to_lowercase() == path_key)
+        }) {
+            let item = &mut self.items[index];
+            let id = item.id;
+            let mut changed = false;
+            if let ShelfKind::File {
+                size_bytes: stored_size,
+                is_dir: stored_is_dir,
+                icon: stored_icon,
+                ..
+            } = &mut item.kind
+            {
+                if *stored_size != size_bytes || *stored_is_dir {
+                    *stored_size = size_bytes;
+                    *stored_is_dir = false;
+                    item.meta_label = file_label(size_bytes, false);
+                    changed = true;
+                }
+                if icon.is_some() && stored_icon.is_none() {
+                    *stored_icon = icon;
+                    changed = true;
+                }
+            }
+            if !self.move_to_front(index) && changed {
+                self.bump_version();
+            }
+            return Some(id);
+        }
+        self.make_room(false)?;
+        let display_name = if name.trim().is_empty() {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_text.clone())
+        } else {
+            name
+        };
+        let id = self.insert(
+            ShelfKind::File {
+                path: path_text,
+                name: display_name,
+                size_bytes,
+                is_dir: false,
+                icon,
+            },
+            hash,
+            file_label(size_bytes, false),
+        );
+        Some(id)
+    }
+
+    /// Updates an existing Shelf file item's icon by ID only.
+    /// Never re-inserts an item that has been removed or cleared.
+    pub fn update_file_icon(&mut self, id: u64, icon: RawIcon) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        if let ShelfKind::File {
+            icon: stored_icon, ..
+        } = &mut item.kind
+        {
+            if stored_icon.is_none() {
+                *stored_icon = Some(icon);
+                self.bump_version();
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let Some(index) = self.items.iter().position(|item| item.id == id) else {
             return false;
         };
-        self.items.remove(index);
+        self.discard(index);
         self.bump_version();
         true
     }
@@ -234,8 +424,44 @@ impl ShelfStore {
     pub fn clear(&mut self) {
         if !self.items.is_empty() {
             self.items.clear();
+            self.recency.clear();
             self.bump_version();
         }
+    }
+
+    pub fn toggle_pin(&mut self, id: u64) -> bool {
+        let Some(item) = self.items.iter_mut().find(|item| item.id == id) else {
+            return false;
+        };
+        item.pinned = !item.pinned;
+        self.items.sort_by_key(|item| {
+            (
+                !item.pinned,
+                self.recency.iter().position(|&id| id == item.id),
+            )
+        });
+        self.bump_version();
+        true
+    }
+
+    pub fn clear_unpinned(&mut self) -> bool {
+        let pinned = self.items.partition_point(|item| item.pinned);
+        if pinned == self.items.len() {
+            return false;
+        }
+        self.items.truncate(pinned);
+        self.recency.clear();
+        self.recency.extend(self.items.iter().map(|item| item.id));
+        self.bump_version();
+        true
+    }
+
+    pub fn filtered_items(&self, filter: ClipboardFilter, query: &str) -> Vec<&ShelfItem> {
+        let query = query.to_lowercase();
+        self.items
+            .iter()
+            .filter(|item| matches_filter(item, filter, &query))
+            .collect()
     }
 
     pub fn get(&self, id: u64) -> Option<&ShelfItem> {
@@ -300,26 +526,74 @@ impl ShelfStore {
     }
 
     pub fn copy_item_to_clipboard(&mut self, id: u64) -> bool {
-        let Some(item) = self.get(id) else {
-            return false;
-        };
-        let result = match &item.kind {
+        self.copy_item_to_clipboard_seq(id).is_some()
+    }
+
+    pub fn copy_item_to_clipboard_seq(&mut self, id: u64) -> Option<u32> {
+        let result = match &self.get(id)?.kind {
             ShelfKind::Text { full, .. } | ShelfKind::File { path: full, .. } => {
-                let bytes: Vec<u8> = full
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .flat_map(u16::to_le_bytes)
-                    .collect();
-                write_clipboard(CF_UNICODETEXT.0.into(), &bytes)
+                self.write_text(full)
             }
-            ShelfKind::Image { dib_bytes, .. } => write_clipboard(CF_DIB.0.into(), dib_bytes),
+            ShelfKind::Image { dib_bytes, .. } => self.write_data(CF_DIB.0.into(), dib_bytes),
         };
-        if let Ok(sequence) = result {
-            self.ignore_seq = Some(sequence);
-            true
-        } else {
-            false
+        self.record_copy(result)
+    }
+
+    /// Returns (saved to shelf, copied to clipboard), even when all slots are pinned.
+    pub fn push_and_copy_text(&mut self, text: &str) -> (bool, bool) {
+        if text.trim().is_empty() {
+            return (false, false);
         }
+        if let Some(id) = self.push_text_with_id(text) {
+            return (true, self.copy_item_to_clipboard(id));
+        }
+        let result = self.write_text(text);
+        (false, self.record_copy(result).is_some())
+    }
+
+    /// Returns (saved to shelf, copied to clipboard), even when the image quota is pinned.
+    pub fn push_and_copy_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        dib_bytes: Vec<u8>,
+        thumb_bgra: Vec<u8>,
+        thumb_w: u32,
+        thumb_h: u32,
+    ) -> (bool, bool) {
+        if width == 0 || height == 0 || dib_bytes.is_empty() {
+            return (false, false);
+        }
+        match self.try_push_image(width, height, dib_bytes, thumb_bgra, thumb_w, thumb_h) {
+            Ok(id) => (true, self.copy_item_to_clipboard(id)),
+            Err(dib_bytes) => {
+                let result = self.write_data(CF_DIB.0.into(), &dib_bytes);
+                (false, self.record_copy(result).is_some())
+            }
+        }
+    }
+
+    fn write_text(&self, text: &str) -> Result<u32> {
+        let bytes: Vec<u8> = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        self.write_data(CF_UNICODETEXT.0.into(), &bytes)
+    }
+
+    fn write_data(&self, format: u32, bytes: &[u8]) -> Result<u32> {
+        #[cfg(test)]
+        if let Some(writer) = self.clipboard_writer {
+            return writer(format, bytes);
+        }
+        write_clipboard(format, bytes)
+    }
+
+    fn record_copy(&mut self, result: Result<u32>) -> Option<u32> {
+        let sequence = result.ok()?;
+        self.ignore_seq = Some(sequence);
+        Some(sequence)
     }
 
     fn skip_clipboard_sequence(&self, sequence: u32) -> bool {
@@ -332,28 +606,59 @@ impl ShelfStore {
             .position(|item| item.hash == hash && matches(&item.kind))
     }
 
-    fn insert(&mut self, kind: ShelfKind, hash: u64, meta_label: String) {
-        self.next_id += 1;
-        if self.items.len() == MAX_SHELF_ITEMS {
-            self.items.pop();
+    fn discard(&mut self, index: usize) {
+        let removed = self.items.remove(index);
+        self.recency.retain(|&id| id != removed.id);
+    }
+
+    fn make_room(&mut self, for_image: bool) -> Option<()> {
+        let is_image = |item: &ShelfItem| matches!(item.kind, ShelfKind::Image { .. });
+        // At both caps a single image eviction makes room for the new entry.
+        if for_image
+            && self.items.iter().filter(|item| is_image(item)).count() >= MAX_SHELF_IMAGE_ITEMS
+        {
+            let oldest = self
+                .items
+                .iter()
+                .rposition(|item| !item.pinned && is_image(item))?;
+            self.discard(oldest);
+        } else if self.items.len() >= MAX_SHELF_ITEMS {
+            let oldest = self.items.iter().rposition(|item| !item.pinned)?;
+            self.discard(oldest);
         }
+        Some(())
+    }
+
+    fn insert(&mut self, kind: ShelfKind, hash: u64, meta_label: String) -> u64 {
+        self.next_id += 1;
+        self.recency.insert(0, self.next_id);
         self.items.insert(
-            0,
+            self.items.partition_point(|item| item.pinned),
             ShelfItem {
                 id: self.next_id,
                 kind,
                 hash,
                 meta_label,
+                pinned: false,
             },
         );
         self.bump_version();
+        self.next_id
     }
 
     fn move_to_front(&mut self, index: usize) -> bool {
-        if index == 0 {
+        let item = &self.items[index];
+        self.recency.retain(|&id| id != item.id);
+        self.recency.insert(0, item.id);
+        let front = if item.pinned {
+            0
+        } else {
+            self.items.partition_point(|item| item.pinned)
+        };
+        if index == front {
             return false;
         }
-        self.items[..=index].rotate_right(1);
+        self.items[front..=index].rotate_right(1);
         self.bump_version();
         true
     }
@@ -386,7 +691,7 @@ fn text_preview(text: &str) -> String {
 
 fn file_label(size_bytes: u64, is_dir: bool) -> String {
     if is_dir {
-        return tr!("Folder").to_owned();
+        return "Folder".to_owned();
     }
     let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     if size_bytes < 1024 {
@@ -510,14 +815,30 @@ fn write_clipboard(format: u32, bytes: &[u8]) -> Result<u32> {
         EmptyClipboard()?;
         SetClipboardData(format, HANDLE(buffer.0 .0))?;
         std::mem::forget(buffer);
-        Ok(GetClipboardSequenceNumber())
+        drop(_clipboard);
+        drop(owner);
+        let verify_clip = Clipboard::open(HWND::default())?;
+        let seq = GetClipboardSequenceNumber();
+        let payload_matches = verify_clip
+            .read_data(format, |current| {
+                (current.get(..bytes.len()) == Some(bytes)).then_some(())
+            })
+            .is_some();
+        drop(verify_clip);
+        if !payload_matches {
+            return Err(Error::from_hresult(E_ABORT));
+        }
+        Ok(seq)
     }
 }
 
 fn decode_clipboard_text(bytes: &[u8]) -> Option<String> {
     let mut units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .take_while(|&unit| unit != 0)
         .take(MAX_TEXT_BYTES + 1)
         .collect();
@@ -598,7 +919,7 @@ fn dib_thumbnail(bytes: &[u8]) -> Option<DibThumbnail> {
 
     // Legacy 32-bit BI_RGB producers often leave the fourth byte zero for opaque images.
     let rgb_has_alpha =
-        masks.is_none() && bpp == 32 && pixels.chunks_exact(4).any(|pixel| pixel[3] != 0);
+        masks.is_none() && bpp == 32 && pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0);
     let edge = width.max(height).max(MAX_THUMB_EDGE);
     let scaled = |size: u32| {
         ((u64::from(size) * u64::from(MAX_THUMB_EDGE) + u64::from(edge / 2)) / u64::from(edge))
@@ -710,6 +1031,7 @@ impl ChannelMask {
     }
 }
 
+#[allow(dead_code)]
 pub struct DropTargetGuard {
     hwnd: HWND,
 }
@@ -724,6 +1046,7 @@ impl Drop for DropTargetGuard {
 }
 
 /// Installs the target on the window's message-loop thread. Drop the guard before destroying it.
+#[allow(dead_code)]
 pub fn install_drop_target(
     hwnd: HWND,
     tx: Sender<ShelfDragEvent>,
@@ -873,20 +1196,261 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn evicts_the_two_oldest_of_twelve_unique_items() {
+    fn evicts_the_two_oldest_of_forty_two_unique_items() {
         let mut shelf = ShelfStore::new();
-        for index in 0..12 {
+        for index in 0..42 {
             assert!(shelf.push_text(&format!("Text {index}")));
         }
 
-        assert_eq!(MAX_SHELF_ITEMS, 10);
+        assert_eq!(MAX_SHELF_ITEMS, 40);
         assert_eq!(shelf.items().len(), MAX_SHELF_ITEMS);
-        for (item, index) in shelf.items().iter().zip((2..12).rev()) {
+        for (item, index) in shelf.items().iter().zip((2..42).rev()) {
             assert!(
                 matches!(&item.kind, ShelfKind::Text { full, .. } if *full == format!("Text {index}"))
             );
         }
-        assert_eq!(shelf.version(), 12);
+        assert_eq!(shelf.version(), 42);
+    }
+
+    fn ids(shelf: &ShelfStore) -> Vec<u64> {
+        shelf.items().iter().map(|item| item.id).collect()
+    }
+
+    fn add_image(shelf: &mut ShelfStore, byte: u8) -> Option<u64> {
+        shelf.push_image_with_id(640, 480, vec![byte], vec![0; 4], 1, 1)
+    }
+
+    #[test]
+    fn pins_preserve_copy_order_across_toggles_and_duplicates() {
+        let mut shelf = ShelfStore::new();
+        let a = shelf.push_text_with_id("A").unwrap();
+        let b = shelf.push_text_with_id("B").unwrap();
+        let c = shelf.push_text_with_id("C").unwrap();
+        assert!(shelf.toggle_pin(c));
+        assert!(shelf.toggle_pin(a));
+        let d = shelf.push_text_with_id("D").unwrap();
+        assert_eq!(ids(&shelf), [c, a, d, b]);
+        assert_eq!(shelf.version(), 6);
+
+        assert!(shelf.push_text("A"));
+        assert!(shelf.get(a).unwrap().pinned);
+        assert!(shelf.push_text("B"));
+        assert_eq!(ids(&shelf), [a, c, b, d]);
+        assert_eq!(shelf.push_text_with_id("B"), Some(b));
+        assert_eq!(shelf.version(), 8);
+        assert!(shelf.toggle_pin(a));
+        assert_eq!(ids(&shelf), [c, b, a, d]);
+        assert!(shelf.toggle_pin(c));
+        assert_eq!(ids(&shelf), [b, a, d, c]);
+        assert!(shelf.items().iter().all(|item| !item.pinned));
+    }
+
+    #[test]
+    fn recopying_the_first_pin_refreshes_its_recency_when_unpinned() {
+        let mut shelf = ShelfStore::new();
+        let a = shelf.push_text_with_id("A").unwrap();
+        shelf.toggle_pin(a);
+        let b = shelf.push_text_with_id("B").unwrap();
+        assert_eq!(shelf.push_text_with_id("A"), Some(a));
+        shelf.toggle_pin(a);
+        assert_eq!(ids(&shelf), [a, b]);
+    }
+
+    #[test]
+    fn oldest_pin_survives_eviction_and_clear_unpinned() {
+        let mut shelf = ShelfStore::new();
+        let pin = shelf.push_text_with_id("pin").unwrap();
+        shelf.toggle_pin(pin);
+        let oldest = shelf.push_text_with_id("evict").unwrap();
+        for i in 0..39 {
+            assert!(shelf.push_text(&i.to_string()));
+        }
+        assert_eq!(shelf.items().len(), 40);
+        assert_eq!(shelf.items()[0].id, pin);
+        assert!(shelf.get(oldest).is_none());
+        let version = shelf.version();
+        assert!(shelf.clear_unpinned());
+        assert_eq!(ids(&shelf), [pin]);
+        assert!(!shelf.clear_unpinned());
+        assert!(!shelf.toggle_pin(oldest));
+        assert_eq!(shelf.version(), version + 1);
+        shelf.clear();
+        assert!(shelf.items().is_empty());
+    }
+
+    #[test]
+    fn fully_pinned_shelf_refuses_new_items_without_changing_version() {
+        let mut shelf = ShelfStore::new();
+        for i in 0..40 {
+            let id = shelf.push_text_with_id(&i.to_string()).unwrap();
+            assert!(shelf.toggle_pin(id));
+        }
+        let before = ids(&shelf);
+        let version = shelf.version();
+        assert!(!shelf.push_text("overflow"));
+        assert_eq!(add_image(&mut shelf, 1), None);
+        assert_eq!(shelf.version(), version);
+        assert_eq!(ids(&shelf), before);
+        assert!(shelf.push_text("0"));
+        assert_eq!(shelf.items()[0].id, before[39]);
+        assert!(shelf.items().iter().all(|item| item.pinned));
+    }
+
+    #[test]
+    fn full_pinned_shelf_still_copies_unicode_text_and_ignores_its_sequence() {
+        let mut shelf = ShelfStore::new();
+        for i in 0..MAX_SHELF_ITEMS {
+            let id = shelf.push_text_with_id(&i.to_string()).unwrap();
+            assert!(shelf.toggle_pin(id));
+        }
+        let before = (ids(&shelf), shelf.version());
+        shelf.clipboard_writer = Some(|format, bytes| {
+            assert_eq!(format, u32::from(CF_UNICODETEXT.0));
+            assert_eq!(decode_clipboard_text(bytes).as_deref(), Some("new 🧭"));
+            assert!(bytes.ends_with(&[0, 0]));
+            Ok(42)
+        });
+
+        assert_eq!(shelf.push_and_copy_text("new 🧭"), (false, true));
+        assert_eq!((ids(&shelf), shelf.version()), before);
+        assert!(shelf.skip_clipboard_sequence(42));
+    }
+
+    #[test]
+    fn pinned_image_quota_copies_new_snips_and_reuses_duplicates() {
+        let mut shelf = ShelfStore::new();
+        for i in 0..MAX_SHELF_IMAGE_ITEMS {
+            let id = add_image(&mut shelf, i as u8).unwrap();
+            assert!(shelf.toggle_pin(id));
+        }
+        let before = (ids(&shelf), shelf.version());
+        shelf.clipboard_writer = Some(|format, bytes| {
+            assert_eq!(format, u32::from(CF_DIB.0));
+            assert_eq!(bytes, [99, 100]);
+            Ok(43)
+        });
+        assert_eq!(
+            shelf.push_and_copy_image(640, 480, vec![99, 100], vec![0; 4], 1, 1),
+            (false, true)
+        );
+        assert_eq!((ids(&shelf), shelf.version()), before);
+        assert!(shelf.skip_clipboard_sequence(43));
+
+        shelf.clipboard_writer = Some(|_, bytes| {
+            assert_eq!(bytes, [0]);
+            Ok(44)
+        });
+        assert_eq!(
+            shelf.push_and_copy_image(640, 480, vec![0], vec![0; 4], 1, 1),
+            (true, true)
+        );
+        assert_eq!(shelf.items().len(), MAX_SHELF_IMAGE_ITEMS);
+        assert_eq!(shelf.items()[0].id, *before.0.last().unwrap());
+        assert!(shelf.skip_clipboard_sequence(44));
+    }
+
+    #[test]
+    fn invalid_inputs_skip_copy_and_failed_writes_preserve_the_last_sequence() {
+        let mut shelf = ShelfStore::new();
+        shelf.clipboard_writer = Some(|_, _| panic!("invalid input reached the clipboard"));
+        assert_eq!(shelf.push_and_copy_text(" \t\n"), (false, false));
+        for (w, h, dib) in [(0, 1, vec![1]), (1, 0, vec![1]), (1, 1, vec![])] {
+            assert_eq!(
+                shelf.push_and_copy_image(w, h, dib, vec![0; 4], 1, 1),
+                (false, false)
+            );
+        }
+        assert!(shelf.items().is_empty());
+        assert_eq!(shelf.copy_item_to_clipboard_seq(999), None);
+
+        shelf.clipboard_writer = Some(|_, _| Ok(45));
+        let id = shelf.push_text_with_id("first").unwrap();
+        assert_eq!(shelf.copy_item_to_clipboard_seq(id), Some(45));
+        shelf.clipboard_writer = Some(|_, _| Err(Error::from_hresult(E_POINTER)));
+        assert_eq!(shelf.push_and_copy_text("second"), (true, false));
+        assert_eq!(shelf.copy_item_to_clipboard_seq(id), None);
+        assert_eq!(shelf.ignore_seq, Some(45));
+    }
+
+    #[test]
+    fn image_limit_evicts_only_the_oldest_unpinned_image_at_both_caps() {
+        let mut shelf = ShelfStore::new();
+        let old_text = shelf.push_text_with_id("older than any image").unwrap();
+        let pin = add_image(&mut shelf, 0).unwrap();
+        shelf.toggle_pin(pin);
+        let oldest = add_image(&mut shelf, 1).unwrap();
+        for i in 2..8 {
+            add_image(&mut shelf, i).unwrap();
+        }
+        for i in 0..31 {
+            assert!(shelf.push_text(&i.to_string()));
+        }
+        let snip = add_image(&mut shelf, 8).unwrap();
+        assert_eq!(ids(&shelf)[..2], [pin, snip]);
+        assert_eq!(shelf.items().len(), 40);
+        assert_eq!(shelf.filtered_items(ClipboardFilter::Images, "").len(), 8);
+        assert!(shelf.get(oldest).is_none());
+        assert!(shelf.get(old_text).is_some());
+    }
+
+    #[test]
+    fn all_pinned_images_block_new_images_but_allow_duplicates_and_text() {
+        let mut shelf = ShelfStore::new();
+        for i in 0..8 {
+            let id = add_image(&mut shelf, i).unwrap();
+            shelf.toggle_pin(id);
+        }
+        let before = ids(&shelf);
+        let version = shelf.version();
+        assert!(!shelf.push_image(640, 480, vec![8], vec![0; 4], 1, 1));
+        assert_eq!(ids(&shelf), before);
+        assert_eq!(shelf.version(), version);
+        assert_eq!(add_image(&mut shelf, 0), Some(before[7]));
+        assert!(shelf.items()[0].pinned);
+        assert!(shelf.push_text("plain text"));
+        assert_eq!(shelf.items().len(), 9);
+    }
+
+    #[test]
+    fn filters_match_full_text_normalized_preview_files_and_image_metadata() {
+        use ClipboardFilter::*;
+        assert_eq!(
+            ClipboardFilter::ALL.map(ClipboardFilter::label),
+            ["All", "Text", "Images", "Files", "Pinned"]
+        );
+        let mut shelf = ShelfStore::new();
+        let text = shelf
+            .push_text_with_id(&format!("Café\n  notes {} Needle", "x".repeat(100)))
+            .unwrap();
+        let image = add_image(&mut shelf, 1).unwrap();
+        let file = shelf.insert(
+            ShelfKind::File {
+                path: r"C:\Work\Report.PDF".into(),
+                name: "Report.PDF".into(),
+                size_bytes: 10,
+                is_dir: false,
+                icon: None,
+            },
+            42,
+            "10 B".into(),
+        );
+        shelf.toggle_pin(text);
+        let search = |filter, query: &str| {
+            shelf
+                .filtered_items(filter, query)
+                .into_iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(search(All, ""), [text, file, image]);
+        assert_eq!(search(Pinned, "neeDLE"), [text]);
+        assert_eq!(search(Text, "CAFÉ NOTES"), [text]);
+        assert_eq!(search(Files, "report.pdf"), [file]);
+        assert_eq!(search(All, r"WORK\"), [file]);
+        assert_eq!(search(Images, "IMaGE"), [image]);
+        assert_eq!(search(All, "640 × 480"), [image]);
+        assert!(search(Pinned, "pdf").is_empty());
+        assert!(search(Images, "needle").is_empty());
     }
 
     #[test]

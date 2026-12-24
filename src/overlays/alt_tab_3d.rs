@@ -468,8 +468,8 @@ fn extract_icon_dominant_color(icon: Option<&RawIcon>) -> (f32, f32, f32) {
 unsafe fn create_fallback_text_formats(
     dwrite: &IDWriteFactory,
 ) -> Result<(IDWriteTextFormat, IDWriteTextFormat)> {
-    let font = wide_null("Microsoft YaHei UI");
-    let locale = wide_null("zh-CN");
+    let font = wide_null("Segoe UI Variable Text");
+    let locale = wide_null("en-US");
     let trimming = DWRITE_TRIMMING {
         granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
         delimiter: 0,
@@ -797,7 +797,7 @@ unsafe fn bake_fallback_card_with_ctx(
     } else if !subtitle.is_empty() {
         subtitle
     } else {
-        tr!("Window")
+        "Window"
     };
     let title_w = wide_null(primary_label);
     let title_len = title_w.len().saturating_sub(1);
@@ -812,9 +812,9 @@ unsafe fn bake_fallback_card_with_ctx(
 
     let sub_label = if is_iconic {
         if !subtitle.is_empty() && subtitle != primary_label {
-            tr!("Minimized · {}").replace("{}", subtitle)
+            format!("Minimized · {}", subtitle)
         } else {
-            tr!("Minimized").to_string()
+            "Minimized".to_string()
         }
     } else if !subtitle.is_empty() && subtitle != primary_label {
         subtitle.to_string()

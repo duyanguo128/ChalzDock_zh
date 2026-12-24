@@ -237,16 +237,14 @@ impl GfxContext {
                 FontWeight::SemiBold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 FontWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
             };
-            // 字体优先用 Segoe UI Variable Display;中文等缺字形由 DirectWrite 自动回退到系统中文字体(微软雅黑)。
-            // 直接指定微软雅黑作为族名,保证简体中文在本机稳定渲染,英文/数字仍由系统字体回退呈现。
             let fmt = self.dwrite.CreateTextFormat(
-                w!("Microsoft YaHei UI"),
+                w!("Segoe UI Variable Display"),
                 None,
                 dw_weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
-                w!("zh-cn"),
+                w!("en-us"),
             )?;
             let ta = match align {
                 TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -2575,6 +2573,7 @@ impl CompositionSurface {
         if text.is_empty() {
             return;
         }
+        let text = crate::i18n::display(text);
         if let Some(b) = self.brush(rgba.0, rgba.1, rgba.2, rgba.3) {
             let wide: Vec<u16> = text.encode_utf16().collect();
             unsafe {
@@ -2601,6 +2600,7 @@ impl CompositionSurface {
         if text.is_empty() {
             return;
         }
+        let text = crate::i18n::display(text);
         let wide: Vec<u16> = text.encode_utf16().collect();
         if cfg.is_liquid_glass() {
             if let Some(shadow_b) = self.brush(0.01, 0.03, 0.08, 0.42 * rgba.3) {
@@ -2678,6 +2678,7 @@ impl CompositionSurface {
         if text.is_empty() {
             return;
         }
+        let text = crate::i18n::display(text);
         let Some(blur) = &self.blur_effect else {
             self.draw_text("••••••", fmt, rect, rgba);
             return;

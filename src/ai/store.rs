@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -26,224 +25,43 @@ pub fn can_add_extra_slot(extra_count: usize) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AiProvider {
-    // ---- 国内常用 ----
-    SiliconFlow,
-    Zhipu,
-    DeepSeek,
-    Moonshot,
-    Qwen,
-    BaiduWenxin,
-    Doubao,
-    MiniMax,
-    StepFun,
-    Baichuan,
-    Yi,
-    Hunyuan,
-    SenseNova,
-    // ---- 国外常用 ----
-    OpenAI,
-    Anthropic,
-    GoogleGemini,
-    xAI,
-    Mistral,
-    Groq,
-    OpenRouter,
-    Together,
-    Fireworks,
-    Cohere,
-    Perplexity,
+    Claude,
+    Codex,
 }
 
 impl AiProvider {
-    pub const ALL: [AiProvider; 24] = [
-        AiProvider::SiliconFlow,
-        AiProvider::Zhipu,
-        AiProvider::DeepSeek,
-        AiProvider::Moonshot,
-        AiProvider::Qwen,
-        AiProvider::BaiduWenxin,
-        AiProvider::Doubao,
-        AiProvider::MiniMax,
-        AiProvider::StepFun,
-        AiProvider::Baichuan,
-        AiProvider::Yi,
-        AiProvider::Hunyuan,
-        AiProvider::SenseNova,
-        AiProvider::OpenAI,
-        AiProvider::Anthropic,
-        AiProvider::GoogleGemini,
-        AiProvider::xAI,
-        AiProvider::Mistral,
-        AiProvider::Groq,
-        AiProvider::OpenRouter,
-        AiProvider::Together,
-        AiProvider::Fireworks,
-        AiProvider::Cohere,
-        AiProvider::Perplexity,
-    ];
+    pub const ALL: [AiProvider; 2] = [AiProvider::Claude, AiProvider::Codex];
 
     pub fn key(self) -> &'static str {
         match self {
-            AiProvider::SiliconFlow => "SiliconFlow",
-            AiProvider::Zhipu => "Zhipu",
-            AiProvider::DeepSeek => "DeepSeek",
-            AiProvider::Moonshot => "Moonshot",
-            AiProvider::Qwen => "Qwen",
-            AiProvider::BaiduWenxin => "BaiduWenxin",
-            AiProvider::Doubao => "Doubao",
-            AiProvider::MiniMax => "MiniMax",
-            AiProvider::StepFun => "StepFun",
-            AiProvider::Baichuan => "Baichuan",
-            AiProvider::Yi => "Yi",
-            AiProvider::Hunyuan => "Hunyuan",
-            AiProvider::SenseNova => "SenseNova",
-            AiProvider::OpenAI => "OpenAI",
-            AiProvider::Anthropic => "Anthropic",
-            AiProvider::GoogleGemini => "GoogleGemini",
-            AiProvider::xAI => "xAI",
-            AiProvider::Mistral => "Mistral",
-            AiProvider::Groq => "Groq",
-            AiProvider::OpenRouter => "OpenRouter",
-            AiProvider::Together => "Together",
-            AiProvider::Fireworks => "Fireworks",
-            AiProvider::Cohere => "Cohere",
-            AiProvider::Perplexity => "Perplexity",
+            AiProvider::Codex => "Codex",
+            AiProvider::Claude => "Claude",
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
-            AiProvider::SiliconFlow => tr!("SiliconFlow"),
-            AiProvider::Zhipu => tr!("Zhipu GLM"),
-            AiProvider::DeepSeek => tr!("DeepSeek"),
-            AiProvider::Moonshot => tr!("Moonshot Kimi"),
-            AiProvider::Qwen => tr!("Qwen DashScope"),
-            AiProvider::BaiduWenxin => tr!("Baidu Qianfan"),
-            AiProvider::Doubao => tr!("Doubao Volcengine"),
-            AiProvider::MiniMax => tr!("MiniMax"),
-            AiProvider::StepFun => tr!("StepFun"),
-            AiProvider::Baichuan => tr!("Baichuan"),
-            AiProvider::Yi => tr!("01.AI Yi"),
-            AiProvider::Hunyuan => tr!("Tencent Hunyuan"),
-            AiProvider::SenseNova => tr!("SenseNova"),
-            AiProvider::OpenAI => tr!("OpenAI"),
-            AiProvider::Anthropic => tr!("Anthropic Claude"),
-            AiProvider::GoogleGemini => tr!("Google Gemini"),
-            AiProvider::xAI => tr!("xAI Grok"),
-            AiProvider::Mistral => tr!("Mistral AI"),
-            AiProvider::Groq => tr!("Groq"),
-            AiProvider::OpenRouter => tr!("OpenRouter"),
-            AiProvider::Together => tr!("Together AI"),
-            AiProvider::Fireworks => tr!("Fireworks AI"),
-            AiProvider::Cohere => tr!("Cohere"),
-            AiProvider::Perplexity => tr!("Perplexity"),
+            AiProvider::Codex => "ChatGPT",
+            AiProvider::Claude => "Claude Code",
         }
-    }
-
-    pub fn short_name(self) -> &'static str {
-        match self {
-            AiProvider::SiliconFlow => "SiliconFlow",
-            AiProvider::Zhipu => "Zhipu",
-            AiProvider::DeepSeek => "DeepSeek",
-            AiProvider::Moonshot => "Moonshot",
-            AiProvider::Qwen => "Qwen",
-            AiProvider::BaiduWenxin => "Qianfan",
-            AiProvider::Doubao => "Doubao",
-            AiProvider::MiniMax => "MiniMax",
-            AiProvider::StepFun => "StepFun",
-            AiProvider::Baichuan => "Baichuan",
-            AiProvider::Yi => "Yi",
-            AiProvider::Hunyuan => "Hunyuan",
-            AiProvider::SenseNova => "SenseNova",
-            AiProvider::OpenAI => "OpenAI",
-            AiProvider::Anthropic => "Anthropic",
-            AiProvider::GoogleGemini => "Gemini",
-            AiProvider::xAI => "xAI",
-            AiProvider::Mistral => "Mistral",
-            AiProvider::Groq => "Groq",
-            AiProvider::OpenRouter => "OpenRouter",
-            AiProvider::Together => "Together",
-            AiProvider::Fireworks => "Fireworks",
-            AiProvider::Cohere => "Cohere",
-            AiProvider::Perplexity => "Perplexity",
-        }
-    }
-
-    /// Dock 摘要用的两字母标签。
-    pub fn short_tag(self) -> &'static str {
-        match self {
-            AiProvider::SiliconFlow => "SF",
-            AiProvider::Zhipu => "ZH",
-            AiProvider::DeepSeek => "DS",
-            AiProvider::Moonshot => "KS",
-            AiProvider::Qwen => "QW",
-            AiProvider::BaiduWenxin => "BD",
-            AiProvider::Doubao => "DB",
-            AiProvider::MiniMax => "MM",
-            AiProvider::StepFun => "ST",
-            AiProvider::Baichuan => "BC",
-            AiProvider::Yi => "01",
-            AiProvider::Hunyuan => "HY",
-            AiProvider::SenseNova => "SN",
-            AiProvider::OpenAI => "OA",
-            AiProvider::Anthropic => "AN",
-            AiProvider::GoogleGemini => "GM",
-            AiProvider::xAI => "XA",
-            AiProvider::Mistral => "MS",
-            AiProvider::Groq => "GQ",
-            AiProvider::OpenRouter => "OR",
-            AiProvider::Together => "TA",
-            AiProvider::Fireworks => "FW",
-            AiProvider::Cohere => "CO",
-            AiProvider::Perplexity => "PX",
-        }
-    }
-
-    /// 下拉分组：0=国内，1=国外。
-    pub fn is_domestic(self) -> bool {
-        (self as usize) < 13
     }
 
     pub fn dashboard_url(self) -> &'static str {
         match self {
-            AiProvider::SiliconFlow => "https://cloud.siliconflow.cn/account/balance",
-            AiProvider::Zhipu => "https://open.bigmodel.cn/usercenter/overview",
-            AiProvider::DeepSeek => "https://platform.deepseek.com/usage",
-            AiProvider::Moonshot => "https://platform.moonshot.cn/console/account",
-            AiProvider::Qwen => "https://bailian.console.aliyun.com/",
-            AiProvider::BaiduWenxin => "https://console.bce.baidu.com/qianfan/overview",
-            AiProvider::Doubao => "https://console.volcengine.com/ark",
-            AiProvider::MiniMax => "https://platform.minimaxi.com/user-center/basic-information/interface-key",
-            AiProvider::StepFun => "https://platform.stepfun.com/account",
-            AiProvider::Baichuan => "https://platform.baichuan-ai.com/console",
-            AiProvider::Yi => "https://platform.lingyiwanwu.com/",
-            AiProvider::Hunyuan => "https://console.cloud.tencent.com/hunyuan",
-            AiProvider::SenseNova => "https://platform.sensecoreapi.com/",
-            AiProvider::OpenAI => "https://platform.openai.com/usage",
-            AiProvider::Anthropic => "https://console.anthropic.com/settings/billing",
-            AiProvider::GoogleGemini => "https://aistudio.google.com/usage",
-            AiProvider::xAI => "https://console.x.ai/",
-            AiProvider::Mistral => "https://console.mistral.ai/billing",
-            AiProvider::Groq => "https://console.groq.com/settings/billing",
-            AiProvider::OpenRouter => "https://openrouter.ai/credits",
-            AiProvider::Together => "https://api.together.xyz/settings/billing",
-            AiProvider::Fireworks => "https://fireworks.ai/account/billing",
-            AiProvider::Cohere => "https://dashboard.cohere.com/billing",
-            AiProvider::Perplexity => "https://www.perplexity.ai/settings/api",
+            AiProvider::Codex => "https://chatgpt.com/codex/settings/usage",
+            AiProvider::Claude => "https://claude.ai/settings/usage",
         }
     }
 
     pub fn icon_png_bytes(self) -> &'static [u8] {
         match self {
-            AiProvider::OpenAI | AiProvider::xAI | AiProvider::Groq | AiProvider::Perplexity => {
-                include_bytes!("../../assets/ai_icons/chatgpt.png")
-            }
-            _ => include_bytes!("../../assets/ai_icons/claude.png"),
+            AiProvider::Codex => include_bytes!("../../assets/ai_icons/chatgpt.png"),
+            AiProvider::Claude => include_bytes!("../../assets/ai_icons/claude.png"),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AccountSlot {
     pub id: String,
     pub label: String,
@@ -310,6 +128,18 @@ impl AiAccountStore {
             let trimmed = raw.trim_start_matches('\u{feff}');
             if let Ok(parsed) = serde_json::from_str::<StoreData>(trimmed) {
                 return parsed;
+            }
+            // A retired provider may use a different slot schema. Keep the
+            // shared store untouched on read and recover the supported slots.
+            if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                for key in ["Providers", "Active"] {
+                    if let Some(map) = json.get_mut(key).and_then(|v| v.as_object_mut()) {
+                        map.retain(|name, _| AiProvider::ALL.iter().any(|p| p.key() == name));
+                    }
+                }
+                if let Ok(parsed) = serde_json::from_value(json) {
+                    return parsed;
+                }
             }
         }
         StoreData::default()
@@ -488,117 +318,51 @@ impl AiAccountStore {
         true
     }
 
+    pub fn update_slot_label_from_email(provider: AiProvider, slot_id: &str, email: &str) {
+        Self::update_slot_label_in_root(&Self::root_dir(), provider, slot_id, email);
+    }
+
+    fn update_slot_label_in_root(root: &Path, provider: AiProvider, slot_id: &str, email: &str) {
+        if slot_id.eq_ignore_ascii_case(DEFAULT_SLOT_ID) {
+            return;
+        }
+        let mut clean = email.trim().to_string();
+        if let Some(at) = clean.find('@') {
+            clean.truncate(at);
+        }
+        if clean.len() > 14 {
+            clean.truncate(14);
+        }
+        if clean.is_empty() {
+            return;
+        }
+        let _guard = lock_store();
+        let mut data = Self::load_data_from(root);
+        if let Some(list) = data.providers.get_mut(provider.key()) {
+            if let Some(slot) = list.iter_mut().find(|s| s.id.eq_ignore_ascii_case(slot_id)) {
+                if slot.label.starts_with("Acc ") && slot.label != clean {
+                    slot.label = clean;
+                    Self::save_data_to(root, &data);
+                }
+            }
+        }
+    }
+
     pub fn credential_file_path(provider: AiProvider, slot: &AccountSlot) -> PathBuf {
         if let Some(dir) = &slot.cred_dir {
-            return dir.join("api_key.json");
+            return match provider {
+                AiProvider::Codex => dir.join("auth.json"),
+                AiProvider::Claude => dir.join(".credentials.json"),
+            };
         }
         let home = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let folder = match provider {
-            AiProvider::SiliconFlow => ".siliconflow".to_string(),
-            AiProvider::Zhipu => ".zhipu".to_string(),
-            other => format!(".{}", other.key().to_ascii_lowercase()),
-        };
-        home.join(folder).join("api_key.json")
-    }
-
-    pub fn save_api_key(provider: AiProvider, slot: &AccountSlot, api_key: &str) {
-        let trimmed = api_key.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let path = Self::credential_file_path(provider, slot);
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let payload = serde_json::json!({
-            "provider": provider.key(),
-            "slot": slot.id,
-            "api_key": trimmed,
-            "saved_at_ms": crate::ai::oauth::now_ms(),
-        });
-        if let Ok(json) = serde_json::to_string_pretty(&payload) {
-            let _ = fs::write(&path, json);
+        match provider {
+            AiProvider::Codex => home.join(".codex").join("auth.json"),
+            AiProvider::Claude => home.join(".claude").join(".credentials.json"),
         }
     }
-
-    pub fn load_api_key(provider: AiProvider, slot: &AccountSlot) -> Option<String> {
-        let path = Self::credential_file_path(provider, slot);
-        let raw = fs::read_to_string(path).ok()?;
-        let value: Value = serde_json::from_str(&raw).ok()?;
-        let api_key = value
-            .get("api_key")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())?;
-        if api_key.is_empty() {
-            None
-        } else {
-            Some(api_key)
-        }
-    }
-
-    /// 已配置的服务商 = 至少一个槽位存在有效 API Key。
-    /// AI 页初始为空，只展示这里返回的服务商。
-    pub fn configured_providers() -> Vec<AiProvider> {
-        AiProvider::ALL
-            .into_iter()
-            .filter(|p| Self::is_provider_configured(*p))
-            .collect()
-    }
-
-    pub fn is_provider_configured(provider: AiProvider) -> bool {
-        Self::get_slots(provider)
-            .iter()
-            .any(|slot| Self::load_api_key(provider, slot).is_some())
-    }
-
-    /// 保存一个服务商的默认槽位 Key（配置弹窗调用）。
-    pub fn configure_provider(provider: AiProvider, api_key: &str) -> bool {
-        let trimmed = api_key.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let default_slot = AccountSlot {
-            id: DEFAULT_SLOT_ID.to_string(),
-            label: "Acc 1".to_string(),
-            cred_dir: None,
-            is_default: true,
-        };
-        Self::save_api_key(provider, &default_slot, trimmed);
-        true
-    }
-
-    /// 删除一个已配置服务商的全部 Key 与槽位，使其从 AI 页消失。
-    pub fn remove_provider(provider: AiProvider) -> bool {
-        let _guard = lock_store();
-        let root = Self::root_dir();
-        let mut data = Self::load_data_from(&root);
-        let had = data.providers.remove(provider.key()).is_some()
-            || data.active.remove(provider.key()).is_some();
-        // 默认槽位 Key 位于 USERPROFILE（可能不在 store root 下）
-        let default_slot = AccountSlot {
-            id: DEFAULT_SLOT_ID.to_string(),
-            label: "Acc 1".to_string(),
-            cred_dir: None,
-            is_default: true,
-        };
-        let default_path = Self::credential_file_path(provider, &default_slot);
-        let removed_default = default_path.exists();
-        let _ = fs::remove_file(default_path);
-        // 删除该服务商的全部槽位目录
-        let provider_dir = root.join(provider.key());
-        if provider_dir.exists() {
-            let _ = fs::remove_dir_all(&provider_dir);
-        }
-        if had || removed_default {
-            Self::save_data_to(&root, &data);
-            true
-        } else {
-            false
-        }
-    }
-
 }
 
 #[cfg(test)]
@@ -627,9 +391,25 @@ mod tests {
     }
 
     #[test]
+    fn existing_codex_slot_survives_provider_changes() {
+        let root = TempRoot::new();
+        fs::write(root.0.join("accounts.json"), r#"{
+            "Providers":{"Retired":{"obsolete":true},
+                         "Codex":[{"Id":"abc","Label":"Existing"}]},
+            "Active":{"Retired":"legacy","Codex":"abc"}
+        }"#).unwrap();
+        let provider = AiProvider::Codex;
+        let slots = AiAccountStore::get_slots_in_root(&root.0, provider);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[1].cred_dir, Some(root.0.join("Codex").join("abc")));
+        assert_eq!(AiAccountStore::load_data_from(&root.0).active[provider.key()], "abc");
+        assert_eq!(provider.display_name(), "ChatGPT");
+    }
+
+    #[test]
     fn slot_store_persists_three_slots_and_rejects_a_fourth() {
         let root = TempRoot::new();
-        let provider = AiProvider::Zhipu;
+        let provider = AiProvider::Codex;
 
         let second = AiAccountStore::create_slot_in_root(&root.0, provider).unwrap();
         let third = AiAccountStore::create_slot_in_root(&root.0, provider).unwrap();
@@ -642,6 +422,40 @@ mod tests {
         assert!(slots[0].is_default);
         assert_eq!(slots[1].cred_dir, second.cred_dir);
         assert_eq!(slots[2].cred_dir, third.cred_dir);
+    }
+
+    #[test]
+    fn concurrent_blur_reset_and_label_update_both_persist() {
+        let temp = TempRoot::new();
+        let root = temp.0.as_path();
+        let provider = AiProvider::Codex;
+        let slot = AiAccountStore::create_slot_in_root(root, provider).unwrap();
+        AiAccountStore::set_blur_enabled_in_root(root, false);
+        assert!(!AiAccountStore::load_data_from(root).blur_account_labels);
+        let legacy_tmp = root.join("accounts.json.tmp");
+        fs::write(&legacy_tmp, b"existing temp file").unwrap();
+        let start = std::sync::Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                AiAccountStore::set_blur_enabled_in_root(root, true);
+            });
+            scope.spawn(|| {
+                start.wait();
+                AiAccountStore::update_slot_label_in_root(
+                    root,
+                    provider,
+                    &slot.id,
+                    "example@example.test",
+                );
+            });
+        });
+
+        let data = AiAccountStore::load_data_from(root);
+        assert!(data.blur_account_labels);
+        assert_eq!(data.providers[provider.key()][0].label, "example");
+        assert_eq!(fs::read(legacy_tmp).unwrap(), b"existing temp file");
     }
 
     #[test]

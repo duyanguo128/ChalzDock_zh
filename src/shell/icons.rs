@@ -1,14 +1,18 @@
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::SIZE;
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW,
+    SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW,
     SHGFI_ICON, SHGFI_LARGEICON, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CopyIcon, DestroyIcon, DrawIconEx, GetClassLongPtrW, GetIconInfo, IsHungAppWindow,
+    SendMessageTimeoutW, DI_MASK, DI_NORMAL, GCLP_HICON, GCLP_HICONSM, HICON, ICONINFO, ICON_BIG,
+    ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, WM_GETICON,
+};
 
 /// Raw premultiplied BGRA bitmap extracted from Windows Shell (safe to pass across threads).
 #[derive(Clone)]
@@ -122,15 +126,15 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<RawIcon> {
     }
 
     // Ensure premultiplied alpha for Direct2D (if all alpha bytes are 0, treat as opaque)
-    let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
     if !has_alpha {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             if px[0] != 0 || px[1] != 0 || px[2] != 0 {
                 px[3] = 255;
             }
         }
     } else {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             let a = px[3] as u16;
             if a < 255 {
                 px[0] = ((px[0] as u16 * a) / 255) as u8;
@@ -148,3 +152,179 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<RawIcon> {
 }
 
 pub const RECYCLE_BIN_SHELL: &str = "shell:::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+/// Fallback icon extraction directly from a live HWND (`WM_GETICON` + `GetClassLongPtrW`),
+/// rendered to a premultiplied 64x64 BGRA DIBSection with full GDI / `DestroyIcon` cleanup.
+pub fn extract_window_icon(hwnd: HWND) -> Option<RawIcon> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let borrowed = query_window_hicon(hwnd)?;
+        // CopyIcon validates the handle and gives us an owned HICON so we never destroy the window's icon.
+        let owned = CopyIcon(borrowed).ok()?;
+        let res = hicon_to_bgra(owned, 64);
+        let _ = DestroyIcon(owned);
+        res
+    }
+}
+
+unsafe fn query_window_hicon(hwnd: HWND) -> Option<HICON> {
+    if !IsHungAppWindow(hwnd).as_bool() {
+        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut raw_res: usize = 0;
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                25,
+                Some(&mut raw_res),
+            );
+            if ok.0 != 0 && raw_res != 0 {
+                return Some(HICON(raw_res as *mut std::ffi::c_void));
+            }
+        }
+    }
+    for index in [GCLP_HICON, GCLP_HICONSM] {
+        let raw = GetClassLongPtrW(hwnd, index);
+        if raw != 0 {
+            return Some(HICON(raw as *mut std::ffi::c_void));
+        }
+    }
+    None
+}
+
+unsafe fn render_hicon_dib(hicon: HICON, size: i32, flags: u32, fill_byte: u8) -> Option<Vec<u8>> {
+    if size <= 0 || size > 512 {
+        return None;
+    }
+    let w = size as u32;
+    let h = size as u32;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let hdc = CreateCompatibleDC(None);
+    if hdc.is_invalid() {
+        return None;
+    }
+    let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let Ok(hbmp) = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) else {
+        let _ = DeleteDC(hdc);
+        return None;
+    };
+    if hbmp.is_invalid() || bits_ptr.is_null() {
+        if !hbmp.is_invalid() {
+            let _ = DeleteObject(hbmp);
+        }
+        let _ = DeleteDC(hdc);
+        return None;
+    }
+
+    let byte_len = (w * h * 4) as usize;
+    std::ptr::write_bytes(bits_ptr as *mut u8, fill_byte, byte_len);
+
+    let old_obj = SelectObject(hdc, hbmp);
+    let draw_ok = DrawIconEx(
+        hdc,
+        0,
+        0,
+        hicon,
+        size,
+        size,
+        0,
+        None,
+        windows::Win32::UI::WindowsAndMessaging::DI_FLAGS(flags),
+    )
+    .is_ok();
+    let _ = GdiFlush();
+
+    let pixels = if draw_ok {
+        let slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+        Some(slice.to_vec())
+    } else {
+        None
+    };
+
+    if !old_obj.is_invalid() {
+        let _ = SelectObject(hdc, old_obj);
+    }
+    let _ = DeleteObject(hbmp);
+    let _ = DeleteDC(hdc);
+    pixels
+}
+
+unsafe fn hicon_to_bgra(hicon: HICON, size: i32) -> Option<RawIcon> {
+    let mut pixels = render_hicon_dib(hicon, size, DI_NORMAL.0, 0x00)?;
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+    if has_alpha {
+        let needs_premultiply = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > px[3] || px[1] > px[3] || px[2] > px[3]);
+        if needs_premultiply {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                let a = px[3] as u16;
+                if a < 255 {
+                    px[0] = ((px[0] as u16 * a) / 255) as u8;
+                    px[1] = ((px[1] as u16 * a) / 255) as u8;
+                    px[2] = ((px[2] as u16 * a) / 255) as u8;
+                }
+            }
+        }
+    } else if let Some(mask) = render_hicon_dib(hicon, size, DI_MASK.0, 0xFF) {
+        for (px, m) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask.as_chunks::<4>().0)
+        {
+            if m[0] == 0 && m[1] == 0 && m[2] == 0 {
+                px[3] = 255;
+            } else {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 0;
+            }
+        }
+    } else {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                px[3] = 255;
+            }
+        }
+    }
+
+    if !pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+        return None;
+    }
+
+    Some(RawIcon {
+        width: size as u32,
+        height: size as u32,
+        bgra: pixels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_window_icon_returns_none_for_null_hwnd() {
+        assert!(extract_window_icon(HWND::default()).is_none());
+    }
+}

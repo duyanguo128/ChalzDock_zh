@@ -56,6 +56,7 @@ pub struct StartMenuView {
     max_scroll_px: f32,
     mouse_pos: Option<(f32, f32)>,
     hits: Vec<HitItem>,
+    app_hits: Vec<(D2D_RECT_F, AppEntry)>,
     tab_hits: Vec<(D2D_RECT_F, StartTab)>,
     gpu_icons: HashMap<String, ID2D1Bitmap1>,
     username: String,
@@ -93,6 +94,7 @@ impl StartMenuView {
             max_scroll_px: 0.0,
             mouse_pos: None,
             hits: Vec::new(),
+            app_hits: Vec::new(),
             tab_hits: Vec::new(),
             gpu_icons: HashMap::new(),
             username,
@@ -112,6 +114,7 @@ impl StartMenuView {
         self.max_scroll_px = 0.0;
         self.tab = StartTab::Pinned;
         self.mouse_pos = None;
+        self.app_hits.clear();
         self.open_anim = 0.0;
         self.visible = true;
     }
@@ -137,15 +140,7 @@ impl StartMenuView {
     }
 
     fn inverse_open_point(&self, x: f32, y: f32) -> (f32, f32) {
-        if self.open_anim >= 0.999 {
-            return (x, y);
-        }
-        let t = self.open_anim.clamp(0.0, 1.0);
-        let scale = 0.955 + 0.045 * t;
-        let slide_y = (1.0 - t) * 14.0;
-        let cx = self.w * 0.5;
-        let cy = self.h;
-        (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
+        inverse_start_open_point(x, y, self.w, self.h, self.open_anim)
     }
 
     pub fn set_mouse(&mut self, pos: Option<(f32, f32)>) -> bool {
@@ -212,6 +207,10 @@ impl StartMenuView {
             }
         }
         None
+    }
+
+    pub fn app_entry_at(&self, x: f32, y: f32) -> Option<AppEntry> {
+        start_app_entry_at_hits(&self.app_hits, x, y, self.w, self.h, self.open_anim)
     }
 
     fn ensure_cached_items(&mut self, catalog: &AppCatalog) {
@@ -287,6 +286,7 @@ impl StartMenuView {
 
         let hover_pos = self.hover_point();
         self.hits.clear();
+        self.app_hits.clear();
         self.tab_hits.clear();
         self.surface.begin_draw();
 
@@ -355,7 +355,7 @@ impl StartMenuView {
             .draw_line(40.2, 40.2, 44.0, 44.0, 1.6, glass_col);
 
         let search_text = if self.query.is_empty() {
-            tr!("Search apps, settings, or tools...")
+            "Search apps, settings, or tools..."
         } else {
             &self.query
         };
@@ -386,8 +386,8 @@ impl StartMenuView {
         let pinned_r = rect_f(seg.left + 2.0, seg.top + 2.0, 79.0, 22.0);
         let all_r = rect_f(seg.left + 85.0, seg.top + 2.0, 79.0, 22.0);
         for (r, label, tab_kind) in [
-            (pinned_r, tr!("Pinned"), StartTab::Pinned),
-            (all_r, tr!("All Apps"), StartTab::AllApps),
+            (pinned_r, "Pinned", StartTab::Pinned),
+            (all_r, "All Apps", StartTab::AllApps),
         ] {
             let active = self.tab == tab_kind && self.query.is_empty();
             let hov = hover_pos
@@ -485,15 +485,19 @@ impl StartMenuView {
             let hit_top = tile.top.max(grid_y);
             let hit_bottom = tile.bottom.min(viewport_bottom);
             if hit_bottom > hit_top {
+                let hit_rect = D2D_RECT_F {
+                    left: tile.left,
+                    top: hit_top,
+                    right: tile.right,
+                    bottom: hit_bottom,
+                };
                 self.hits.push(HitItem {
-                    rect: D2D_RECT_F {
-                        left: tile.left,
-                        top: hit_top,
-                        right: tile.right,
-                        bottom: hit_bottom,
-                    },
+                    rect: hit_rect,
                     action: StartMenuAction::Launch(item.target.clone(), item.name.clone()),
                 });
+                if is_launchable_start_app_target(&item.target) {
+                    self.app_hits.push((hit_rect, item.clone()));
+                }
             }
         }
 
@@ -721,31 +725,31 @@ const FOOTER_BTN_GAP: f32 = 8.0;
 fn footer_buttons(windows_update_pending: bool) -> [(&'static str, u8, StartMenuAction); 7] {
     [
         (
-            crate::i18n::tr("Files"),
+            "Files",
             0,
             StartMenuAction::Launch("explorer.exe".into(), "File Explorer".into()),
         ),
         (
-            crate::i18n::tr("Settings"),
+            "Settings",
             1,
             StartMenuAction::Launch("ms-settings:".into(), "Windows Settings".into()),
         ),
         (
             if windows_update_pending {
-                crate::i18n::tr("Update Ready")
+                "Update Ready"
             } else {
-                crate::i18n::tr("Update")
+                "Update"
             },
             6,
             StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into()),
         ),
-        (crate::i18n::tr("Lock"), 2, StartMenuAction::LockPc),
-        (crate::i18n::tr("Sleep"), 5, StartMenuAction::SleepPc),
+        ("Lock", 2, StartMenuAction::LockPc),
+        ("Sleep", 5, StartMenuAction::SleepPc),
         (
             if windows_update_pending {
-                crate::i18n::tr("Update & Restart")
+                "Update & Restart"
             } else {
-                crate::i18n::tr("Restart")
+                "Restart"
             },
             3,
             if windows_update_pending {
@@ -756,9 +760,9 @@ fn footer_buttons(windows_update_pending: bool) -> [(&'static str, u8, StartMenu
         ),
         (
             if windows_update_pending {
-                crate::i18n::tr("Update & Shut Down")
+                "Update & Shut Down"
             } else {
-                crate::i18n::tr("Shut Down")
+                "Shut Down"
             },
             4,
             if windows_update_pending {
@@ -785,6 +789,82 @@ fn footer_tooltip_width(label: &str) -> f32 {
     (label.len() as f32 * 6.8 + 18.0).clamp(48.0, 148.0)
 }
 
+fn is_launchable_start_app_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("action:")
+}
+
+fn inverse_start_open_point(x: f32, y: f32, w: f32, h: f32, open_anim: f32) -> (f32, f32) {
+    if open_anim >= 0.999 {
+        return (x, y);
+    }
+    let t = open_anim.clamp(0.0, 1.0);
+    let scale = 0.955 + 0.045 * t;
+    let slide_y = (1.0 - t) * 14.0;
+    let cx = w * 0.5;
+    let cy = h;
+    (cx + (x - cx) / scale, cy + (y - slide_y - cy) / scale)
+}
+
+#[cfg(test)]
+fn compute_start_app_hit_rects(
+    items: &[AppEntry],
+    w: f32,
+    h: f32,
+    scroll_y: f32,
+) -> Vec<(D2D_RECT_F, AppEntry)> {
+    let cols = 5usize;
+    let grid_x = 20.0;
+    let grid_y = 108.0;
+    let cell_w = (w - 40.0) / cols as f32;
+    let cell_h = 84.0;
+    let foot_y = h - 54.0;
+    let viewport_bottom = foot_y - 6.0;
+
+    let mut out = Vec::new();
+    for (abs_idx, item) in items.iter().enumerate() {
+        if !is_launchable_start_app_target(&item.target) {
+            continue;
+        }
+        let row = abs_idx / cols;
+        let col = abs_idx % cols;
+        let cx = grid_x + col as f32 * cell_w;
+        let cy = grid_y + row as f32 * cell_h - scroll_y;
+        let tile = rect_f(cx + 4.0, cy + 2.0, cell_w - 8.0, cell_h - 6.0);
+        let hit_top = tile.top.max(grid_y);
+        let hit_bottom = tile.bottom.min(viewport_bottom);
+        if hit_bottom > hit_top {
+            out.push((
+                D2D_RECT_F {
+                    left: tile.left,
+                    top: hit_top,
+                    right: tile.right,
+                    bottom: hit_bottom,
+                },
+                item.clone(),
+            ));
+        }
+    }
+    out
+}
+
+fn start_app_entry_at_hits(
+    hits: &[(D2D_RECT_F, AppEntry)],
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    open_anim: f32,
+) -> Option<AppEntry> {
+    let (x, y) = inverse_start_open_point(x, y, w, h, open_anim);
+    for (r, entry) in hits {
+        if point_in_rect(x, y, *r) {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
 fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
     if *open_anim >= 1.0 {
         return false;
@@ -800,9 +880,11 @@ fn step_open_anim(open_anim: &mut f32, dt: f32, rate: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        footer_button_rects, footer_buttons, footer_tooltip_width, step_open_anim,
-        StartMenuAction, START_H, START_W,
+        compute_start_app_hit_rects, footer_button_rects, footer_buttons, footer_tooltip_width,
+        start_app_entry_at_hits, step_open_anim, StartMenuAction, START_H, START_W,
     };
+    use crate::overlays::catalog::AppCatalog;
+    use crate::shell::windows::DockAppItem;
 
     #[test]
     fn start_menu_open_anim_settles_to_idle() {
@@ -835,22 +917,105 @@ mod tests {
         assert!(tip_w <= 148.0);
 
         let idle = footer_buttons(false);
-        assert_eq!(idle[2].2, StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into()));
-        assert_eq!(idle[5].2, StartMenuAction::RestartPc);
-        assert_eq!(idle[6].2, StartMenuAction::ShutDownPc);
+        assert_eq!(idle[2].0, "Update");
+        assert_eq!(
+            idle[2].2,
+            StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into())
+        );
+        assert_eq!(idle[5], ("Restart", 3, StartMenuAction::RestartPc));
+        assert_eq!(idle[6], ("Shut Down", 4, StartMenuAction::ShutDownPc));
 
         let pending = footer_buttons(true);
+        assert_eq!(pending[2].0, "Update Ready");
         assert_eq!(
             pending[2].2,
             StartMenuAction::Launch("ms-settings:windowsupdate".into(), "Windows Update".into())
         );
         assert_eq!(
-            pending[5].2,
-            StartMenuAction::UpdateAndRestartPc
+            pending[5],
+            ("Update & Restart", 3, StartMenuAction::UpdateAndRestartPc)
         );
         assert_eq!(
-            pending[6].2,
-            StartMenuAction::UpdateAndShutDownPc
+            pending[6],
+            ("Update & Shut Down", 4, StartMenuAction::UpdateAndShutDownPc)
         );
+    }
+
+    #[test]
+    fn start_menu_right_click_hits_app_tiles_and_ignores_tabs_footer_and_clipped_rows() {
+        let pins = vec![
+            DockAppItem {
+                id: "pin:notepad".into(),
+                name: "Notepad".into(),
+                launch_target: r"C:\Windows\notepad.exe".into(),
+                exe_path: r"C:\Windows\notepad.exe".into(),
+                package_family: None,
+                is_pinned: true,
+                is_running: false,
+                is_active: false,
+                hwnds: Vec::new(),
+                window_titles: Vec::new(),
+                icon: None,
+            },
+            DockAppItem {
+                id: "pin:calc".into(),
+                name: "Calculator".into(),
+                launch_target: r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+                    .into(),
+                exe_path: String::new(),
+                package_family: Some("microsoft.windowscalculator_8wekyb3d8bbwe".into()),
+                is_pinned: true,
+                is_running: false,
+                is_active: false,
+                hwnds: Vec::new(),
+                window_titles: Vec::new(),
+                icon: None,
+            },
+        ];
+        let catalog = AppCatalog::start(&pins);
+        let items = catalog.pinned_entries();
+        assert!(items.len() >= 2);
+
+        let w = START_W as f32;
+        let h = START_H as f32;
+        let hits = compute_start_app_hit_rects(&items, w, h, 0.0);
+        assert!(hits.len() >= 2);
+
+        // First tile hit returns Notepad
+        let first_rect = hits[0].0;
+        let fx = (first_rect.left + first_rect.right) * 0.5;
+        let fy = (first_rect.top + first_rect.bottom) * 0.5;
+        let hit = start_app_entry_at_hits(&hits, fx, fy, w, h, 1.0)
+            .expect("right-clicking app tile must return AppEntry");
+        assert_eq!(hit.name, items[0].name);
+        assert_eq!(hit.target, items[0].target);
+
+        // Mid-open animation inverse transform hits the same app tile
+        let t = 0.5f32;
+        let scale = 0.955 + 0.045 * t;
+        let slide_y = (1.0 - t) * 14.0;
+        let anim_x = w * 0.5 + (fx - w * 0.5) * scale;
+        let anim_y = h + (fy - h) * scale + slide_y;
+        let anim_hit = start_app_entry_at_hits(&hits, anim_x, anim_y, w, h, t)
+            .expect("mid-animation right-click must map via inverse_open_point");
+        assert_eq!(anim_hit.target, items[0].target);
+
+        // Tab pills ("Pinned" at x=22..101, y=68..90; "All Apps" at x=105..184, y=68..90) return None
+        assert!(start_app_entry_at_hits(&hits, 60.0, 78.0, w, h, 1.0).is_none());
+        assert!(start_app_entry_at_hits(&hits, 140.0, 78.0, w, h, 1.0).is_none());
+
+        // Footer power & system buttons return None
+        for r in footer_button_rects(w, h) {
+            let cx = (r.left + r.right) * 0.5;
+            let cy = (r.top + r.bottom) * 0.5;
+            assert!(
+                start_app_entry_at_hits(&hits, cx, cy, w, h, 1.0).is_none(),
+                "footer button must not trigger app context menu"
+            );
+        }
+
+        // Scroll clipping: scrolling first row above grid_y (108.0) prevents hits in header/tab area
+        let scrolled_hits = compute_start_app_hit_rects(&items, w, h, 90.0);
+        assert!(start_app_entry_at_hits(&scrolled_hits, fx, 95.0, w, h, 1.0).is_none());
     }
 }

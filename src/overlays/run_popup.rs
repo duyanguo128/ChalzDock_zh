@@ -534,7 +534,7 @@ impl RunPopupView {
         if self.state.input.is_empty() {
             self.surface.draw_text_themed(
                 cfg,
-                tr!("Type a program, folder, document, or URL..."),
+                "Type a program, folder, document, or URL...",
                 &self.fmt_input,
                 text_rect,
                 tokens.text_muted,
@@ -615,7 +615,7 @@ impl RunPopupView {
 
         self.surface.draw_text_themed(
             cfg,
-            tr!("RECENT COMMANDS"),
+            "RECENT COMMANDS",
             &self.fmt_section,
             rect_f(18.0, SECTION_Y, 160.0, 16.0),
             tokens.text_muted,
@@ -630,7 +630,7 @@ impl RunPopupView {
             );
         } else if self.state.as_admin {
             self.surface.draw_text(
-                tr!("RUN AS ADMINISTRATOR"),
+                "RUN AS ADMINISTRATOR",
                 &self.fmt_section,
                 rect_f(self.w - 180.0, SECTION_Y, 162.0, 16.0),
                 (0.96, 0.72, 0.28, 0.95),
@@ -639,9 +639,9 @@ impl RunPopupView {
 
         if self.state.filtered_indices.is_empty() {
             let empty_msg = if self.state.mru.is_empty() {
-                tr!("Type an app, path, URL, or ms-settings: command")
+                "Type an app, path, URL, or ms-settings: command"
             } else {
-                tr!("No matching recent commands — press Enter to run")
+                "No matching recent commands — press Enter to run"
             };
             self.surface.draw_text_themed(
                 cfg,
@@ -725,7 +725,7 @@ impl RunPopupView {
             .stroke_rounded_rect(admin_r, 8.0, 1.0, admin_bd);
         self.draw_shield_icon(admin_r.left + 11.0, admin_r.top + 8.0, admin_ink);
         self.surface.draw_text(
-            tr!("Admin"),
+            "Admin",
             &self.fmt_btn,
             rect_f(admin_r.left + 24.0, admin_r.top, admin_r.right - admin_r.left - 30.0, BTN_H),
             admin_ink,
@@ -733,7 +733,7 @@ impl RunPopupView {
 
         // Center-left shortcut hint
         self.surface.draw_text(
-            tr!("Tab Complete · Ctrl+Shift+↵ Admin"),
+            "Tab Complete · Ctrl+Shift+↵ Admin",
             &self.fmt_hint,
             rect_f(104.0, BTN_Y, 240.0, BTN_H),
             (0.52, 0.56, 0.64, 0.82),
@@ -755,7 +755,7 @@ impl RunPopupView {
         );
         self.draw_folder_icon(browse_r.left + 11.0, browse_r.top + 9.0, (0.86, 0.89, 0.94, 0.95));
         self.surface.draw_text(
-            tr!("Browse…"),
+            "Browse…",
             &self.fmt_btn,
             rect_f(
                 browse_r.left + 22.0,

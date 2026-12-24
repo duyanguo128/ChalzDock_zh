@@ -635,9 +635,9 @@ impl WindowPreviewPopup {
             let (header_str, header_ink) = match hovered_btn {
                 Some(0) => (
                     if topmost {
-                        tr!("Unpin from Top")
+                        "Unpin from Top"
                     } else {
-                        tr!("Always on Top")
+                        "Always on Top"
                     },
                     if topmost {
                         (1.0, 0.86, 0.56, 0.98)
@@ -645,10 +645,10 @@ impl WindowPreviewPopup {
                         (0.97, 0.98, 1.0, 0.98)
                     },
                 ),
-                Some(1) => (tr!("Snap Left"), (0.97, 0.98, 1.0, 0.98)),
-                Some(2) => (tr!("Snap Right"), (0.97, 0.98, 1.0, 0.98)),
-                Some(3) => (tr!("Minimize"), (0.97, 0.98, 1.0, 0.98)),
-                Some(4) => (tr!("Close"), (1.0, 0.80, 0.82, 0.98)),
+                Some(1) => ("Snap Left", (0.97, 0.98, 1.0, 0.98)),
+                Some(2) => ("Snap Right", (0.97, 0.98, 1.0, 0.98)),
+                Some(3) => ("Minimize", (0.97, 0.98, 1.0, 0.98)),
+                Some(4) => ("Close", (1.0, 0.80, 0.82, 0.98)),
                 _ => {
                     let s = if card.info.title.trim().is_empty() {
                         self.app_name.as_str()
@@ -704,9 +704,9 @@ impl WindowPreviewPopup {
                 }
                 if let Some(ref fmts) = self.formats {
                     let msg = if card.info.is_minimized {
-                        tr!("Minimized")
+                        "Minimized"
                     } else {
-                        tr!("Preview unavailable")
+                        "Preview unavailable"
                     };
                     let lbl_r = rect_f(
                         slot_r.left + 8.0,

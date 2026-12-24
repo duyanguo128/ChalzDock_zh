@@ -52,6 +52,7 @@ const WM_NOTIFICATION_WAKE: u32 = WM_APP;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemNotification {
     pub id: i64,
+    pub event_id: u64,
     pub app_name: String,
     pub title: String,
     pub body: String,
@@ -270,6 +271,7 @@ fn poll(
         service_toast_messages(state, false);
         notifications.push(SystemNotification {
             id,
+            event_id: 0,
             app_name: toast.app_name,
             title: toast.title,
             body: toast.body,
