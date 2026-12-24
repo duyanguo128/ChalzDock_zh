@@ -18,7 +18,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 pub const SPOTLIGHT_W: u32 = 560;
-pub const SPOTLIGHT_H: u32 = 410;
+pub const SPOTLIGHT_VISIBLE_ROWS: usize = 10;
+/// 66px header + rows + 68px footer chrome.
+pub const SPOTLIGHT_H: u32 = (66 + SPOTLIGHT_VISIBLE_ROWS * 46 + 68) as u32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotlightAction {
@@ -55,6 +57,9 @@ pub struct SpotlightView {
     cached_query: String,
     cached_entries_ver: u64,
     selected: usize,
+    scroll: usize,
+    caret_clock: f32,
+    caret_on: bool,
     mouse_pos: Option<(f32, f32)>,
     rows: Vec<SpotRow>,
     row_rects: Vec<D2D_RECT_F>,
@@ -85,6 +90,9 @@ impl SpotlightView {
             cached_query: String::new(),
             cached_entries_ver: u64::MAX,
             selected: 0,
+            scroll: 0,
+            caret_clock: 0.0,
+            caret_on: true,
             mouse_pos: None,
             rows: Vec::new(),
             row_rects: Vec::new(),
@@ -101,13 +109,24 @@ impl SpotlightView {
         self.query.clear();
         self.cached_entries_ver = u64::MAX;
         self.selected = 0;
+        self.scroll = 0;
+        self.caret_clock = 0.0;
+        self.caret_on = true;
         self.mouse_pos = None;
         self.open_anim = 0.0;
         self.visible = true;
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
-        step_open_anim(&mut self.open_anim, dt, 26.0)
+        let anim = step_open_anim(&mut self.open_anim, dt, 26.0);
+        self.caret_clock = (self.caret_clock + dt.clamp(0.0, 0.1)) % 1.08;
+        let on = self.caret_clock < 0.56;
+        if on != self.caret_on {
+            self.caret_on = on;
+            true
+        } else {
+            anim
+        }
     }
 
     pub fn invalidate_catalog(&mut self) {
@@ -126,6 +145,7 @@ impl SpotlightView {
         self.row_rects
             .iter()
             .position(|r| point_in_rect(mx, my, *r))
+            .map(|i| self.scroll + i)
     }
 
     fn hover_point(&self) -> Option<(f32, f32)> {
@@ -147,10 +167,24 @@ impl SpotlightView {
         if ch == '\x08' {
             self.query.pop();
             self.selected = 0;
+            self.scroll = 0;
         } else if !ch.is_control() && self.query.len() < 72 {
             self.query.push(ch);
             self.selected = 0;
+            self.scroll = 0;
         }
+        self.caret_clock = 0.0;
+        self.caret_on = true;
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let max_scroll = self.rows.len().saturating_sub(SPOTLIGHT_VISIBLE_ROWS);
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + SPOTLIGHT_VISIBLE_ROWS {
+            self.scroll = self.selected + 1 - SPOTLIGHT_VISIBLE_ROWS;
+        }
+        self.scroll = self.scroll.min(max_scroll);
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -159,6 +193,26 @@ impl SpotlightView {
         }
         let n = self.rows.len() as isize;
         self.selected = ((self.selected as isize + delta).rem_euclid(n)) as usize;
+        self.ensure_selected_visible();
+    }
+
+    pub fn on_wheel(&mut self, delta: i32) -> bool {
+        if self.rows.len() <= SPOTLIGHT_VISIBLE_ROWS || delta == 0 {
+            return false;
+        }
+        let max_scroll = self.rows.len() - SPOTLIGHT_VISIBLE_ROWS;
+        let step = if delta > 0 { -1 } else { 1 };
+        let next = (self.scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+        if next == self.scroll {
+            return false;
+        }
+        self.scroll = next;
+        if self.selected < self.scroll {
+            self.selected = self.scroll;
+        } else if self.selected >= self.scroll + SPOTLIGHT_VISIBLE_ROWS {
+            self.selected = self.scroll + SPOTLIGHT_VISIBLE_ROWS - 1;
+        }
+        true
     }
 
     pub fn activate_selected(&self) -> Option<SpotlightAction> {
@@ -169,15 +223,19 @@ impl SpotlightView {
         let (x, y) = self.inverse_open_point(x, y);
         for (i, r) in self.row_rects.iter().enumerate() {
             if point_in_rect(x, y, *r) {
-                return self.rows.get(i).map(|row| row.action.clone());
+                return self
+                    .rows
+                    .get(self.scroll + i)
+                    .map(|row| row.action.clone());
             }
         }
         None
     }
 
     pub fn app_entry_at(&self, x: f32, y: f32) -> Option<(String, String)> {
+        let start = self.scroll.min(self.rows.len());
         spotlight_app_entry_at(
-            &self.rows,
+            &self.rows[start..],
             &self.row_rects,
             x,
             y,
@@ -193,6 +251,7 @@ impl SpotlightView {
             self.selected = 0;
         }
         self.rows = rows;
+        self.scroll = 0;
     }
 
     pub fn render(&mut self, gfx: &GfxContext, cfg: &AppConfig, catalog: &mut AppCatalog) {
@@ -267,7 +326,23 @@ impl SpotlightView {
             false,
         );
 
-        // Spotlight input row
+        // Spotlight input row (visually focused field + blinking caret)
+        let field_rect = rect_f(12.0, 8.0, self.w - 24.0, 42.0);
+        self.surface.fill_rounded_rect(
+            field_rect,
+            12.0,
+            if tokens.is_liquid {
+                (1.0, 1.0, 1.0, 0.06)
+            } else {
+                (0.0, 0.0, 0.0, 0.16)
+            },
+        );
+        self.surface.stroke_rounded_rect(
+            field_rect,
+            12.0,
+            1.0,
+            (1.0, 1.0, 1.0, if tokens.is_liquid { 0.14 } else { 0.10 }),
+        );
         let search_col = if tokens.is_liquid {
             tokens.text_primary
         } else {
@@ -283,17 +358,35 @@ impl SpotlightView {
         } else {
             &self.query
         };
+        let query_w = measure_spotlight_text_width(gfx, &self.query, &self.fmt_input);
+        let caret_x = (52.0 + query_w + 1.0).clamp(52.0, self.w - 64.0);
         self.surface.draw_text_themed(
             cfg,
             display_q,
             &self.fmt_input,
-            rect_f(52.0, 10.0, self.w - 110.0, 42.0),
+            rect_f(
+                if placeholder { 63.0 } else { 52.0 },
+                10.0,
+                self.w - if placeholder { 121.0 } else { 110.0 },
+                42.0,
+            ),
             if placeholder {
                 tokens.text_muted
             } else {
                 tokens.text_primary
             },
         );
+        if self.caret_on {
+            self.surface.fill_rounded_rect(
+                rect_f(caret_x, 19.0, 2.0, 20.0),
+                1.0,
+                if placeholder {
+                    (tokens.text_muted.0, tokens.text_muted.1, tokens.text_muted.2, 0.9)
+                } else {
+                    tokens.text_primary
+                },
+            );
+        }
 
         // Esc hint chip
         self.surface
@@ -309,10 +402,17 @@ impl SpotlightView {
         self.surface
             .draw_line(16.0, 58.0, self.w - 16.0, 58.0, 1.0, tokens.divider);
 
-        // Results list
+        // Results list (scrollable window of SPOTLIGHT_VISIBLE_ROWS rows)
         let mut y = 66.0;
         let row_h = 46.0;
-        for (i, row) in self.rows.iter().enumerate() {
+        let visible_len = self
+            .rows
+            .len()
+            .saturating_sub(self.scroll)
+            .min(SPOTLIGHT_VISIBLE_ROWS);
+        for offset in 0..visible_len {
+            let i = self.scroll + offset;
+            let row = &self.rows[i];
             let r = rect_f(12.0, y, self.w - 24.0, row_h - 4.0);
             let hovered = hover_pos
                 .map(|(mx, my)| point_in_rect(mx, my, r))
@@ -407,6 +507,30 @@ impl SpotlightView {
             y += row_h;
         }
 
+        // Thin scroll indicator when there are more matches below the fold
+        if self.rows.len() > SPOTLIGHT_VISIBLE_ROWS {
+            let track = rect_f(
+                self.w - 8.0,
+                68.0,
+                3.0,
+                SPOTLIGHT_VISIBLE_ROWS as f32 * row_h - 8.0,
+            );
+            self.surface
+                .fill_rounded_rect(track, 1.5, (1.0, 1.0, 1.0, 0.08));
+            let max_scroll = (self.rows.len() - SPOTLIGHT_VISIBLE_ROWS) as f32;
+            let thumb_h = (track.bottom - track.top)
+                * SPOTLIGHT_VISIBLE_ROWS as f32
+                / self.rows.len() as f32;
+            let thumb_top = track.top
+                + ((track.bottom - track.top) - thumb_h)
+                    * (self.scroll as f32 / max_scroll.max(1.0));
+            self.surface.fill_rounded_rect(
+                rect_f(track.left, thumb_top, track.right - track.left, thumb_h.max(16.0)),
+                1.5,
+                (1.0, 1.0, 1.0, 0.38),
+            );
+        }
+
         // Quiet keyboard shortcut footer (Raycast / macOS Spotlight craft)
         let foot_y = self.h - 26.0;
         self.surface.draw_line(
@@ -442,9 +566,40 @@ fn build_spotlight_rows(
     running_apps: &[(u32, u64, String, String)],
     self_pid: u32,
 ) -> Vec<SpotRow> {
-    const MAX_VISIBLE_ROWS: usize = 6;
+    const MAX_VISIBLE_ROWS: usize = SPOTLIGHT_VISIBLE_ROWS;
+    const MAX_RESULTS: usize = 48;
+    const FILE_FIRST_PAGE: usize = 3;
+    const MAX_FILE_ROWS: usize = 12;
+    const MAX_APP_ROWS: usize = 36;
     let mut rows = Vec::new();
     let q = raw_query.trim();
+    let has_query = !q.is_empty();
+
+    // Empty query: recent launches first, then the rest of the catalog so the
+    // popup opens as a full scrollable launcher instead of stopping at a few
+    // recent entries.
+    if !has_query {
+        for m in catalog.recent_then_all(MAX_RESULTS) {
+            let badge = if m.is_pinned {
+                "PINNED"
+            } else if m.is_system {
+                "SYSTEM"
+            } else {
+                "APP"
+            };
+            rows.push(SpotRow {
+                title: m.name.clone(),
+                subtitle: m.subtitle.clone(),
+                badge: badge.to_string(),
+                icon_target: Some(m.target.clone()),
+                action: SpotlightAction::Launch(m.target, m.name),
+            });
+            if rows.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+        return rows;
+    }
 
     if let Some(conv) = evaluate_unit_conversion(q) {
         rows.push(SpotRow {
@@ -494,7 +649,7 @@ fn build_spotlight_rows(
                             exe_stem: exe_stem.clone(),
                         },
                     });
-                    if seen_pids.len() >= 4 || rows.len() >= MAX_VISIBLE_ROWS {
+                    if seen_pids.len() >= 8 || rows.len() >= MAX_RESULTS {
                         break;
                     }
                 }
@@ -502,55 +657,53 @@ fn build_spotlight_rows(
         }
     }
 
-    let cmd_cap = MAX_VISIBLE_ROWS.saturating_sub(rows.len()).min(4);
-    for cmd in match_spotlight_commands(q).into_iter().take(cmd_cap) {
-        rows.push(SpotRow {
-            title: cmd.title,
-            subtitle: cmd.subtitle,
-            badge: "CMD".to_string(),
-            icon_target: None,
-            action: SpotlightAction::RunCommand(cmd.kind),
-        });
+    if rows.len() < MAX_RESULTS {
+        let cmd_cap = MAX_RESULTS.saturating_sub(rows.len()).min(6);
+        for cmd in match_spotlight_commands(q).into_iter().take(cmd_cap) {
+            rows.push(SpotRow {
+                title: cmd.title,
+                subtitle: cmd.subtitle,
+                badge: "CMD".to_string(),
+                icon_target: None,
+                action: SpotlightAction::RunCommand(cmd.kind),
+            });
+        }
     }
 
-    let app_cap = MAX_VISIBLE_ROWS.saturating_sub(rows.len()).min(6);
-    if app_cap > 0 {
-        for m in catalog.search(q, app_cap + 3) {
-            // Destructive power commands must only match via exact aliases in match_spotlight_commands.
-            if matches!(
-                m.target.as_str(),
-                "action:lock" | "action:restart" | "action:shutdown"
-            ) {
-                continue;
-            }
-            let badge = if m.is_pinned {
-                "PINNED"
-            } else if m.is_system {
-                "SYSTEM"
-            } else {
-                "APP"
-            };
-            rows.push(SpotRow {
-                title: m.name.clone(),
-                subtitle: m.subtitle.clone(),
-                badge: badge.to_string(),
-                icon_target: Some(m.target.clone()),
-                action: SpotlightAction::Launch(m.target, m.name),
-            });
-            if rows.len() >= MAX_VISIBLE_ROWS {
-                break;
-            }
+    // Gather every matching app (scrollable), not just one page.
+    let mut app_rows = Vec::new();
+    for m in catalog.search(q, MAX_APP_ROWS + 6) {
+        // Destructive power commands must only match via exact aliases in match_spotlight_commands.
+        if matches!(
+            m.target.as_str(),
+            "action:lock" | "action:restart" | "action:shutdown"
+        ) {
+            continue;
+        }
+        let badge = if m.is_pinned {
+            "PINNED"
+        } else if m.is_system {
+            "SYSTEM"
+        } else {
+            "APP"
+        };
+        app_rows.push(SpotRow {
+            title: m.name.clone(),
+            subtitle: m.subtitle.clone(),
+            badge: badge.to_string(),
+            icon_target: Some(m.target.clone()),
+            action: SpotlightAction::Launch(m.target, m.name),
+        });
+        if app_rows.len() >= MAX_APP_ROWS {
+            break;
         }
     }
 
     // Everything SDK full-disk file hits (degrades silently when unavailable).
+    let mut file_rows = Vec::new();
     if crate::sys::everything::available() {
-        let file_cap = MAX_VISIBLE_ROWS.saturating_sub(rows.len()).min(5) as u32;
-        for hit in crate::sys::everything::search(q, file_cap) {
-            if rows.len() >= MAX_VISIBLE_ROWS {
-                break;
-            }
-            rows.push(SpotRow {
+        for hit in crate::sys::everything::search(q, MAX_FILE_ROWS as u32) {
+            file_rows.push(SpotRow {
                 title: hit.name,
                 subtitle: hit.full_path.clone(),
                 badge: "FILE".to_string(),
@@ -560,7 +713,44 @@ fn build_spotlight_rows(
         }
     }
 
-    if !q.is_empty() && rows.len() < MAX_VISIBLE_ROWS {
+    // Keep the first page useful: apps first, but reserve space so local file
+    // hits and web search are visible without scrolling. Everything else
+    // (remaining apps, remaining files) follows and is reachable via wheel.
+    let mut app_iter = app_rows.into_iter();
+    let mut file_iter = file_rows.into_iter().peekable();
+    let remaining_on_first = MAX_VISIBLE_ROWS.saturating_sub(rows.len());
+    let reserve_files = if file_iter.peek().is_some() {
+        FILE_FIRST_PAGE.min(remaining_on_first)
+    } else {
+        0
+    };
+    let first_app_cap = remaining_on_first.saturating_sub(reserve_files);
+    for _ in 0..first_app_cap {
+        match app_iter.next() {
+            Some(r) => rows.push(r),
+            None => break,
+        }
+    }
+    for _ in 0..reserve_files {
+        if let Some(f) = file_iter.next() {
+            rows.push(f);
+        }
+    }
+    for r in app_iter {
+        if rows.len() >= MAX_RESULTS {
+            break;
+        }
+        rows.push(r);
+    }
+    for f in file_iter {
+        if rows.len() >= MAX_RESULTS {
+            break;
+        }
+        rows.push(f);
+    }
+
+    // Web fallback always last, after all local app and file matches.
+    if rows.len() < MAX_RESULTS {
         rows.push(SpotRow {
             title: format!("Search Baidu for \"{}\"", q),
             subtitle: "Open web search in default browser".to_string(),
@@ -570,8 +760,26 @@ fn build_spotlight_rows(
         });
     }
 
-    rows.truncate(MAX_VISIBLE_ROWS);
+    rows.truncate(MAX_RESULTS);
     rows
+}
+
+fn measure_spotlight_text_width(gfx: &GfxContext, text: &str, fmt: &IDWriteTextFormat) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let Ok(layout) = gfx.dwrite.CreateTextLayout(&wide, fmt, 10_000.0, 30.0) else {
+            return (text.chars().count() as f32) * 6.8;
+        };
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            metrics.widthIncludingTrailingWhitespace.max(metrics.width)
+        } else {
+            (text.chars().count() as f32) * 6.8
+        }
+    }
 }
 
 fn inverse_spotlight_open_point(x: f32, y: f32, w: f32, h: f32, open_anim: f32) -> (f32, f32) {
@@ -730,19 +938,27 @@ mod tests {
     }
 
     #[test]
-    fn spotlight_rows_never_exceed_six_when_all_categories_match() {
+    fn spotlight_rows_offer_scrollable_results_beyond_first_page() {
         let catalog = AppCatalog::start(&[]);
         let running = vec![
             (101, 500, "Settings Helper".to_string(), "settings".to_string()),
             (102, 600, "Settings Sync".to_string(), "sync".to_string()),
         ];
-        // Matches multiple built-in apps + commands + web fallback
         let rows = build_spotlight_rows("se", &catalog, &running, 4242);
-        assert!(rows.len() <= 6, "expected at most 6 rows, got {}", rows.len());
+        assert!(
+            rows.len() > 6,
+            "expected more than one page of matches, got {}",
+            rows.len()
+        );
+        assert!(rows.len() <= 48, "expected at most 48 rows, got {}", rows.len());
         let empty_rows = build_spotlight_rows("", &catalog, &running, 4242);
         assert!(
-            empty_rows.len() <= 6,
-            "expected at most 6 rows on empty query, got {}",
+            !empty_rows.is_empty(),
+            "empty query should still list recent and catalog apps"
+        );
+        assert!(
+            empty_rows.len() <= 48,
+            "expected at most 48 rows on empty query, got {}",
             empty_rows.len()
         );
     }

@@ -456,6 +456,7 @@ enum UiEvent {
     StartDeactivate,
     SpotMouseMove(f32, f32),
     SpotMouseLeave,
+    SpotWheel(i32),
     SpotClick(f32, f32),
     SpotlightRightClick(f32, f32),
     SpotChar(char),
@@ -1763,6 +1764,10 @@ unsafe extern "system" fn spot_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_MOUSELEAVE => {
             clear_mouse_track(hwnd);
             push_event(UiEvent::SpotMouseLeave);
+            return LRESULT(0);
+        }
+        WM_MOUSEWHEEL => {
+            push_event(UiEvent::SpotWheel(unpack_wheel(wp)));
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -10466,6 +10471,13 @@ fn main() {
                 UiEvent::SpotMouseLeave => {
                     if let Some(sv) = spot_pop.as_mut() {
                         if sv.set_mouse(None) && sv.visible {
+                            sv.render(&gfx, &cfg, &mut catalog);
+                        }
+                    }
+                }
+                UiEvent::SpotWheel(delta) => {
+                    if let Some(sv) = spot_pop.as_mut() {
+                        if sv.on_wheel(delta) && sv.visible {
                             sv.render(&gfx, &cfg, &mut catalog);
                         }
                     }

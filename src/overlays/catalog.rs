@@ -549,6 +549,24 @@ impl AppCatalog {
         out
     }
 
+    /// Recent launches first, then the rest of the catalog so an empty search
+    /// popup still offers a full, scrollable launcher list.
+    pub fn recent_then_all(&self, limit: usize) -> Vec<AppEntry> {
+        let mut out = self.recent_entries(limit);
+        if out.len() >= limit {
+            return out;
+        }
+        for e in self.snapshot() {
+            if out.len() >= limit {
+                break;
+            }
+            if !out.iter().any(|x| x.target.eq_ignore_ascii_case(&e.target)) {
+                out.push(e);
+            }
+        }
+        out
+    }
+
     pub fn record_launch(&mut self, name: &str) {
         self.recent.retain(|x| !x.eq_ignore_ascii_case(name));
         self.recent.insert(0, name.to_string());
